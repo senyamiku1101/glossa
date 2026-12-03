@@ -1171,6 +1171,7 @@ async function promoteCachedBody(
   entry: {
     meta: HostedBodyMeta;
     markdown: string;
+    blocks?: import("./types").BlockLoc[];
     resources: import("./types").HostedResource[];
   },
   previousStatus?: PrepStatus,

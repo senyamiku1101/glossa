@@ -35,6 +35,7 @@ export function serializeBodyMeta(meta: HostedBodyMeta): string {
     quality: meta.quality,
     generatedAt: meta.generatedAt,
     assetMode: meta.assetMode,
+    ...(meta.blocksFile ? { blocksFile: meta.blocksFile } : {}),
     ...(meta.remote ? { remote: meta.remote } : {}),
     bodySha1: meta.bodySha1,
   };

@@ -178,6 +178,8 @@ export type HostedBodyMeta = {
   quality: QualityLevel;
   generatedAt: string;
   assetMode: "placeholder" | "relative";
+  /** Filename of the synced position map stored beside body.md. */
+  blocksFile?: string;
   remote?: RemoteInfo;
   /** SHA-1 (hex) of the body text written, for user-edit detection. */
   bodySha1: string;

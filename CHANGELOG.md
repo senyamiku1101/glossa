@@ -4,6 +4,41 @@ All notable changes to Glossa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-03
+
+### Added
+
+- **Cross-device sync for the Markdown layout position map
+  (`glossa-blocks.json`)**: `commitHosted()` now remaps block UTF-16 offsets
+  (`mdStart`/`mdEnd`), figure/table `assetPath` references (including
+  PaddleOCR multi-figure page ordering), and inline links to the flat hosted
+  bundle filenames, writing `glossa-blocks.json` right beside `<paper>.md` and
+  `glossa-asset-*.{png,jpg}` inside the Markdown attachment's Zotero storage
+  folder (`storage/<HOSTED_KEY>/`). Native Zotero Storage and WebDAV ZIP sync
+  now restore PDF figure/table hover overlays, selection alignment, and MCP
+  `body_blocks` multimodal figures on a second machine (e.g., Windows → Linux)
+  with zero local cache and no re-conversion.
+- **Zero-cost automatic backfill for pre-v0.3.1 conversions**: on startup,
+  Glossa scans only existing local `glossa/body/cache/` entries on the source
+  machine, matches each writable hosted attachment by exact `bodySha1`, writes
+  its remapped `glossa-blocks.json`, records `"blocksFile":"glossa-blocks.json"`
+  in the first-line metadata comment (leaving the Markdown body untouched so
+  Zotero/WebDAV detects the updated attachment hash/mtime), and queues
+  `to_upload` without re-calling PaddleOCR or MinerU.
+- **Verification**: added `scripts/check-markdown-blocks-sync.mjs` to
+  `scripts/check-markdown-pipeline.mjs`, covering offset/asset remapping,
+  empty-cache cross-device reads with `mtime` drift, stale `bodySha1` guards,
+  and idempotent pre-v0.3.1 backfill.
+
+### Fixed
+
+- **Cross-device PDF freshness check (`mtime` drift)**: when a PDF synced
+  between Windows and Linux has identical byte size but a shifted filesystem
+  `mtime` (due to ZIP 2-second timestamp rounding or WebDAV extraction),
+  `bodyStillMatches()` now falls back to verifying `pdf.attachmentHash` (and a
+  cached `md5Async` check for linked PDFs) against `meta.md5` instead of
+  falsely marking the synced Markdown and position map as stale.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

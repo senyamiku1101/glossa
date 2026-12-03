@@ -34,11 +34,20 @@ import {
 } from "./types";
 export const HOSTED_TITLE_PREFIX = "[Glossa] Body · ";
 export const HOSTED_CONTENT_TYPE = "text/markdown";
+export const HOSTED_BLOCKS_FILENAME = "glossa-blocks.json";
+export const HOSTED_BLOCKS_VERSION = 1;
 const MAX_BODY_BYTES = 64 * 1024 * 1024,
   META_SCAN_BYTES = 64 * 1024,
   ASSET_VERSION_LENGTH = 16;
 const BUNDLE_ASSET_PREFIX = "glossa-asset-";
 const ASSET_RE = /^glossa-asset-[0-9a-f]{16}-\d{1,4}\.[a-z0-9]{1,8}$/;
+
+export type HostedBlocksFile = {
+  v: typeof HOSTED_BLOCKS_VERSION;
+  sourceKey: string;
+  bodySha1: string;
+  blocks: BlockLoc[];
+};
 export type HostedAttachmentRead = {
   attachment: Zotero.Item;
   meta: HostedBodyMeta;
@@ -189,20 +198,220 @@ export function applyBundleAssetLinks(
   markdown: string,
   files: Map<string, string>,
 ): string {
-  let result = markdown;
+  return rewriteBundleAssetLinks(markdown, files).markdown;
+}
+
+type OffsetSpan = { start: number; oldLen: number; newLen: number };
+
+function rewriteBundleAssetLinks(
+  markdown: string,
+  files: Map<string, string>,
+): { markdown: string; mapOffset: (pos: number) => number } {
+  if (files.size === 0 || !markdown) {
+    return { markdown, mapOffset: (pos) => pos };
+  }
+  const patterns: Array<{ needle: string; replacement: string }> = [];
   for (const [relative, fileName] of files) {
-    result = result.split(`](${relative})`).join(`](${fileName})`);
-    result = result.split(`](<${relative}>)`).join(`](<${fileName}>)`);
+    patterns.push({ needle: `](${relative})`, replacement: `](${fileName})` });
+    patterns.push({
+      needle: `](<${relative}>)`,
+      replacement: `](<${fileName}>)`,
+    });
     for (const quote of ['"', "'"]) {
-      result = result
-        .split(`](${relative} ${quote}`)
-        .join(`](${fileName} ${quote}`);
-      result = result
-        .split(`](<${relative}> ${quote}`)
-        .join(`](<${fileName}> ${quote}`);
+      patterns.push({
+        needle: `](${relative} ${quote}`,
+        replacement: `](${fileName} ${quote}`,
+      });
+      patterns.push({
+        needle: `](<${relative}> ${quote}`,
+        replacement: `](<${fileName}> ${quote}`,
+      });
     }
   }
-  return result;
+  // Longer needles first prevents prefix collisions at the same index.
+  patterns.sort((a, b) => b.needle.length - a.needle.length);
+
+  const edits: Array<OffsetSpan & { replacement: string }> = [];
+  let cursor = 0;
+  while (cursor < markdown.length) {
+    let bestIdx = -1;
+    let bestPat: { needle: string; replacement: string } | undefined;
+    for (const pat of patterns) {
+      const idx = markdown.indexOf(pat.needle, cursor);
+      if (idx < 0) continue;
+      if (
+        bestIdx < 0 ||
+        idx < bestIdx ||
+        (idx === bestIdx && pat.needle.length > (bestPat?.needle.length || 0))
+      ) {
+        bestIdx = idx;
+        bestPat = pat;
+      }
+    }
+    if (bestIdx < 0 || !bestPat) break;
+    edits.push({
+      start: bestIdx,
+      oldLen: bestPat.needle.length,
+      newLen: bestPat.replacement.length,
+      replacement: bestPat.replacement,
+    });
+    cursor = bestIdx + bestPat.needle.length;
+  }
+
+  if (edits.length === 0) {
+    return { markdown, mapOffset: (pos) => pos };
+  }
+
+  const parts: string[] = [];
+  let last = 0;
+  for (const edit of edits) {
+    parts.push(markdown.slice(last, edit.start), edit.replacement);
+    last = edit.start + edit.oldLen;
+  }
+  parts.push(markdown.slice(last));
+  const rewritten = parts.join("");
+
+  const mapOffset = (pos: number): number => {
+    let shift = 0;
+    for (const edit of edits) {
+      if (pos <= edit.start) break;
+      const oldEnd = edit.start + edit.oldLen;
+      if (pos >= oldEnd) {
+        shift += edit.newLen - edit.oldLen;
+      } else {
+        // Position fell inside a replaced link token; clamp to replacement end.
+        return edit.start + shift + edit.newLen;
+      }
+    }
+    return Math.max(0, Math.min(rewritten.length, pos + shift));
+  };
+
+  return { markdown: rewritten, mapOffset };
+}
+
+const HOSTED_PAGE_RE =
+  /<!--\s*page\s+(\d+)(?:\s*\(printed\s+([^)]+)\))?\s*-->/gi;
+const HOSTED_IMG_LINK_RE =
+  /!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+["'][^"']*["'])?\s*\)/g;
+
+function extractHostedPageAssetLinks(
+  hostedMarkdown: string,
+): Map<number, string[]> {
+  const byPage = new Map<number, string[]>();
+  const markers: Array<{ pageIndex: number; index: number }> = [];
+  HOSTED_PAGE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = HOSTED_PAGE_RE.exec(hostedMarkdown)) !== null) {
+    const p = Number(m[1]);
+    if (Number.isInteger(p) && p >= 1) {
+      markers.push({ pageIndex: p - 1, index: m.index });
+    }
+  }
+  for (let i = 0; i < markers.length; i++) {
+    const start = markers[i].index;
+    const end =
+      i + 1 < markers.length ? markers[i + 1].index : hostedMarkdown.length;
+    const slice = hostedMarkdown.slice(start, end);
+    const links: string[] = [];
+    HOSTED_IMG_LINK_RE.lastIndex = 0;
+    let img: RegExpExecArray | null;
+    while ((img = HOSTED_IMG_LINK_RE.exec(slice)) !== null) {
+      const ref = (img[1] || img[2] || "").trim();
+      if (ref && isSafeRelativePath(ref)) links.push(ref);
+    }
+    if (links.length) byPage.set(markers[i].pageIndex, links);
+  }
+  return byPage;
+}
+
+/**
+ * Remap block offsets (`mdStart`/`mdEnd`), `assetPath` references, and inline
+ * links to match the flat hosted Markdown bundle written inside
+ * `storage/<attachmentKey>/`, so `glossa-blocks.json` syncs cleanly across
+ * devices via Zotero / WebDAV without needing local cache files.
+ */
+export function remapBlocksForHostedBundle(
+  blocks: readonly BlockLoc[],
+  planMarkdown: string,
+  files: Map<string, string>,
+): { markdown: string; blocks: BlockLoc[] } {
+  const { markdown, mapOffset } = rewriteBundleAssetLinks(planMarkdown, files);
+  if (!blocks.length) return { markdown, blocks: [] };
+
+  const normalizedFiles = new Map<string, string>();
+  for (const [rel, flat] of files) {
+    normalizedFiles.set(rel, flat);
+    const clean = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+    normalizedFiles.set(clean, flat);
+  }
+
+  const pageAssets = extractHostedPageAssetLinks(markdown);
+  const perPageImageOrd = new Map<number, number>();
+
+  const remapped = blocks.map((block) => {
+    const mdStart = mapOffset(block.mdStart);
+    const mdEnd = Math.max(mdStart, mapOffset(block.mdEnd));
+    let assetPath = block.assetPath;
+    if (assetPath) {
+      const clean = assetPath.replace(/\\/g, "/").replace(/^\.\//, "");
+      assetPath =
+        normalizedFiles.get(assetPath) ??
+        normalizedFiles.get(clean) ??
+        assetPath;
+    }
+    if (block.type === "image") {
+      const ord = perPageImageOrd.get(block.pageIndex) ?? 0;
+      perPageImageOrd.set(block.pageIndex, ord + 1);
+      if (!assetPath) {
+        const links = pageAssets.get(block.pageIndex);
+        if (links && ord < links.length) assetPath = links[ord];
+      }
+    }
+    const text =
+      block.text !== undefined
+        ? applyBundleAssetLinks(block.text, files)
+        : undefined;
+    return {
+      ...block,
+      mdStart,
+      mdEnd,
+      ...(assetPath ? { assetPath } : {}),
+      ...(text !== undefined ? { text } : {}),
+    };
+  });
+
+  return { markdown, blocks: remapped };
+}
+
+export function serializeHostedBlocks(file: HostedBlocksFile): string {
+  return JSON.stringify(file);
+}
+
+export function parseHostedBlocks(
+  raw: string,
+  expectedSourceKey?: string,
+  expectedBodySha1?: string,
+): HostedBlocksFile | undefined {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object") return undefined;
+  if (parsed.v !== HOSTED_BLOCKS_VERSION) return undefined;
+  if (typeof parsed.sourceKey !== "string" || !parsed.sourceKey) {
+    return undefined;
+  }
+  if (expectedSourceKey && parsed.sourceKey !== expectedSourceKey) {
+    return undefined;
+  }
+  if (typeof parsed.bodySha1 !== "string") return undefined;
+  if (expectedBodySha1 && parsed.bodySha1 !== expectedBodySha1) {
+    return undefined;
+  }
+  if (!Array.isArray(parsed.blocks)) return undefined;
+  return parsed as HostedBlocksFile;
 }
 function ioUtils(): typeof IOUtils {
   return ztoolkit.getGlobal("IOUtils") as typeof IOUtils;
@@ -273,21 +482,81 @@ export function isLibraryWritable(libraryID: number): boolean {
     return false;
   }
 }
+const MAX_MD5_CACHE = 128;
+const md5FallbackCache = new Map<
+  string,
+  { size: number; mtime: number; md5: string }
+>();
+
+async function readLocalPdfMd5Fallback(
+  pdf: Zotero.Item,
+  current: { size: number; mtime: number },
+): Promise<string> {
+  const key = `${pdf.libraryID}:${pdf.key}`;
+  const cached = md5FallbackCache.get(key);
+  if (
+    cached &&
+    cached.size === current.size &&
+    cached.mtime === current.mtime
+  ) {
+    return cached.md5;
+  }
+  try {
+    const path = await pdf.getFilePathAsync();
+    if (!path || typeof Zotero.Utilities?.Internal?.md5Async !== "function") {
+      return "";
+    }
+    const computed = String(
+      (await Zotero.Utilities.Internal.md5Async(path)) || "",
+    )
+      .toLowerCase()
+      .trim();
+    if (computed) {
+      if (md5FallbackCache.size >= MAX_MD5_CACHE) {
+        const oldest = md5FallbackCache.keys().next().value;
+        if (oldest !== undefined) md5FallbackCache.delete(oldest);
+      }
+      md5FallbackCache.set(key, {
+        size: current.size,
+        mtime: current.mtime,
+        md5: computed,
+      });
+    }
+    return computed;
+  } catch {
+    return "";
+  }
+}
+
 async function bodyStillMatches(
   pdf: Zotero.Item,
   meta: HostedBodyMeta,
   current: { size: number; mtime: number } | undefined,
 ): Promise<boolean> {
-  if (!metaMatchesSource(meta, current)) return false;
+  if (!current) return false;
+  if (meta.size !== current.size) return false;
+  const expectedMd5 = String(meta.md5 || "")
+    .toLowerCase()
+    .trim();
+  let hash: string;
   try {
-    const hash = String((await pdf.attachmentHash) || "")
+    hash = String((await pdf.attachmentHash) || "")
       .toLowerCase()
       .trim();
-    if (!hash) return true;
-    return hash === String(meta.md5 || "").toLowerCase();
   } catch {
-    return true;
+    hash = "";
   }
+  if (metaMatchesSource(meta, current)) {
+    if (!hash || !expectedMd5) return true;
+    return hash === expectedMd5;
+  }
+  // Cross-device sync (e.g., Windows -> Linux via Zotero/WebDAV ZIP) often
+  // shifts file mtime even though the PDF bytes are identical. Fall back to
+  // content MD5 verification when size matches.
+  if (!expectedMd5) return false;
+  if (hash) return hash === expectedMd5;
+  const computed = await readLocalPdfMd5Fallback(pdf, current);
+  return Boolean(computed) && computed === expectedMd5;
 }
 async function itemFromRelated(
   pdf: Zotero.Item,
@@ -625,30 +894,54 @@ export async function readPreparedLayout(
   let blocks: BlockLoc[] = [];
   let cacheDir: string | undefined;
   let markdown = body.markdown;
-  try {
-    const index = await loadCacheIndex();
-    const entry = findAnyCacheEntry(index, {
-      md5: body.meta.md5,
-      size: body.meta.size,
-      mtime: body.meta.mtime,
-    });
-    if (entry) {
-      const cached = await loadCacheEntry(entry.dir);
-      if (cached && cached.meta.sourceKey === pdf.key) {
-        blocks = cached.blocks;
-        cacheDir = entry.dir;
-        // When the hosted body was not edited by the user, prefer the cached
-        // body whose offsets match `blocks.json` verbatim.
-        if (
-          !body.userModified &&
-          bodySha1(cached.markdown) === cached.meta.bodySha1
-        ) {
-          markdown = cached.markdown;
+
+  // 1. Prefer the synced `glossa-blocks.json` shipped beside body.md inside
+  //    the Zotero Markdown attachment storage directory (works across devices
+  //    with zero local cache).
+  if (hostedRoot) {
+    try {
+      const raw = await readText(
+        paths().join(hostedRoot, HOSTED_BLOCKS_FILENAME),
+      );
+      if (raw) {
+        const synced = parseHostedBlocks(raw, pdf.key, body.meta.bodySha1);
+        if (synced && synced.blocks.length > 0) {
+          blocks = synced.blocks;
         }
       }
+    } catch {
+      // Fall through to local cache lookup.
     }
-  } catch {
-    // Missing or unreadable cache falls back to Markdown-only alignment.
+  }
+
+  // 2. Fallback to the local working cache for older bodies that have not yet
+  //    been backfilled with `glossa-blocks.json`.
+  if (blocks.length === 0) {
+    try {
+      const index = await loadCacheIndex();
+      const entry = findAnyCacheEntry(index, {
+        md5: body.meta.md5,
+        size: body.meta.size,
+        mtime: body.meta.mtime,
+      });
+      if (entry) {
+        const cached = await loadCacheEntry(entry.dir);
+        if (cached && cached.meta.sourceKey === pdf.key) {
+          blocks = cached.blocks;
+          cacheDir = entry.dir;
+          // When the hosted body was not edited by the user, prefer the cached
+          // body whose offsets match `blocks.json` verbatim.
+          if (
+            !body.userModified &&
+            bodySha1(cached.markdown) === cached.meta.bodySha1
+          ) {
+            markdown = cached.markdown;
+          }
+        }
+      }
+    } catch {
+      // Missing or unreadable cache falls back to Markdown-only alignment.
+    }
   }
   return {
     markdown,
@@ -728,10 +1021,10 @@ export function safeMarkdownFilename(filename: string): string {
   return stem ? stem + ".md" : "glossa-body.md";
 }
 const writes = new Map<string, Promise<unknown>>();
-function serializeWrite(
+function serializePdfTask<T>(
   pdf: Zotero.Item,
-  fn: () => Promise<HostedWriteResult>,
-): Promise<HostedWriteResult> {
+  fn: () => Promise<T>,
+): Promise<T> {
   const key = pdf.libraryID + ":" + pdf.key;
   const next = (writes.get(key) || Promise.resolve()).catch(() => {}).then(fn);
   writes.set(key, next);
@@ -740,6 +1033,12 @@ function serializeWrite(
   });
   return next;
 }
+function serializeWrite(
+  pdf: Zotero.Item,
+  fn: () => Promise<HostedWriteResult>,
+): Promise<HostedWriteResult> {
+  return serializePdfTask(pdf, fn);
+}
 export function writeHostedBody(
   pdf: Zotero.Item,
   body: ParsedBody,
@@ -747,7 +1046,7 @@ export function writeHostedBody(
 ): Promise<HostedWriteResult> {
   return serializeWrite(pdf, () => {
     const p = prepareHostedBody(body, options);
-    return commitHosted(pdf, p.meta, p.plan, options.force);
+    return commitHosted(pdf, p.meta, p.plan, body.blocks, options.force);
   });
 }
 export function writeHostedFromCache(
@@ -755,6 +1054,7 @@ export function writeHostedFromCache(
   cached: {
     meta: HostedBodyMeta;
     markdown: string;
+    blocks?: BlockLoc[];
     resources: HostedResource[];
   },
   options: { force?: boolean } = {},
@@ -776,6 +1076,7 @@ export function writeHostedFromCache(
         placeholders: 0,
         warnings: [],
       },
+      cached.blocks || [],
       options.force,
     );
   });
@@ -784,6 +1085,7 @@ async function commitHosted(
   pdf: Zotero.Item,
   meta: HostedBodyMeta,
   plan: HostedBodyPlan,
+  blocks: readonly BlockLoc[] = [],
   force = false,
 ): Promise<HostedWriteResult> {
   if (!isLibraryWritable(pdf.libraryID))
@@ -808,8 +1110,17 @@ async function commitHosted(
       hostedAssetToken(meta, resources),
       resources,
     );
-    const markdown = applyBundleAssetLinks(plan.markdown, files);
-    meta = { ...meta, bodySha1: bodySha1(markdown) };
+    const remapped = remapBlocksForHostedBundle(blocks, plan.markdown, files);
+    const markdown = remapped.markdown;
+    const { blocksFile: _ignoredBlocksFile, ...baseMeta } = meta;
+    void _ignoredBlocksFile;
+    meta = {
+      ...baseMeta,
+      ...(remapped.blocks.length > 0
+        ? { blocksFile: HOSTED_BLOCKS_FILENAME }
+        : {}),
+      bodySha1: bodySha1(markdown),
+    };
     const serialized = serializeBodyMeta(meta) + markdown;
     if (!attachment) {
       staging = paths().join(
@@ -845,12 +1156,28 @@ async function commitHosted(
     if (!bodyPath) throw new Error("No local Markdown path");
     const root = paths().parent(bodyPath);
     if (!root) throw new Error("No Markdown storage directory");
-    // Generation-addressed assets first; the atomic Markdown replacement commits the new generation.
+    // Generation-addressed assets and position map first; the atomic Markdown
+    // replacement commits the new generation for Zotero/WebDAV ZIP sync.
     for (const r of resources)
       await writeBytesAtomic(
         paths().join(root, files.get(r.relativePath)!),
         r.bytes,
       );
+    if (remapped.blocks.length > 0) {
+      await writeTextAtomic(
+        paths().join(root, HOSTED_BLOCKS_FILENAME),
+        serializeHostedBlocks({
+          v: HOSTED_BLOCKS_VERSION,
+          sourceKey: pdf.key,
+          bodySha1: meta.bodySha1,
+          blocks: remapped.blocks,
+        }),
+      );
+    } else {
+      await ioUtils().remove(paths().join(root, HOSTED_BLOCKS_FILENAME), {
+        ignoreAbsent: true,
+      });
+    }
     await writeTextAtomic(bodyPath, serialized);
     attachment.setField(
       "title",
@@ -929,6 +1256,165 @@ export function cleanupLegacyPdfBundlesOnce(): Promise<void> {
     Zotero.Prefs.set(pref, true, true);
   })().catch((error) => {
     cleanupPromise = undefined;
+    throw error;
+  }));
+}
+
+let backfillPromise: Promise<number> | undefined;
+
+/**
+ * Zero-cost migration for papers converted before v0.3.1: walks ONLY entries
+ * already present in this machine's local `glossa/body/cache/`, and if the
+ * corresponding hosted Markdown attachment exists on disk without
+ * `glossa-blocks.json`, writes the remapped position map beside `body.md` and
+ * marks the attachment `to_upload` so native Zotero/WebDAV sync propagates it
+ * to other devices without re-running OCR.
+ */
+export function backfillHostedBlocksFromCacheOnce(): Promise<number> {
+  return (backfillPromise ||= (async () => {
+    const index = await loadCacheIndex();
+    const allRows: CacheEntryMeta[] = [];
+    const seenDirs = new Set<string>();
+    for (const rows of Object.values(index.entries || {})) {
+      for (const row of rows || []) {
+        if (!row?.dir || seenDirs.has(row.dir)) continue;
+        seenDirs.add(row.dir);
+        allRows.push(row);
+      }
+    }
+    if (!allRows.length) return 0;
+    allRows.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+    const libs =
+      typeof Zotero.Libraries?.getAll === "function"
+        ? Zotero.Libraries.getAll()
+        : [];
+    const writableLibIds = libs
+      .filter((lib) => lib && isLibraryWritable(lib.libraryID))
+      .map((lib) => lib.libraryID);
+    if (
+      !writableLibIds.length &&
+      typeof Zotero.Libraries?.userLibraryID === "number" &&
+      isLibraryWritable(Zotero.Libraries.userLibraryID)
+    ) {
+      writableLibIds.push(Zotero.Libraries.userLibraryID);
+    }
+    if (!writableLibIds.length) return 0;
+
+    let backfilled = 0;
+    for (const row of allRows) {
+      try {
+        const cached = await loadCacheEntry(row.dir);
+        if (!cached || !cached.blocks.length || !cached.meta.sourceKey) {
+          continue;
+        }
+        let pdf: Zotero.Item | undefined;
+        for (const libId of writableLibIds) {
+          const candidate =
+            Zotero.Items.getByLibraryAndKey?.(libId, cached.meta.sourceKey) ||
+            (await Zotero.Items.getByLibraryAndKeyAsync(
+              libId,
+              cached.meta.sourceKey,
+            ));
+          if (candidate && candidate.isPDFAttachment()) {
+            pdf = candidate;
+            break;
+          }
+        }
+        if (!pdf) continue;
+
+        const targetPdf = pdf;
+        const wrote = await serializePdfTask(targetPdf, async () => {
+          const hosted = await findHostedAttachment(targetPdf);
+          if (!hosted) return false;
+          const bodyPath = await hosted.getFilePathAsync();
+          if (!bodyPath || !(await pathExists(bodyPath))) return false;
+          const root = paths().parent(bodyPath);
+          if (!root) return false;
+
+          const read = await readHostedAttachment(hosted);
+          if (!read || read.meta.sourceKey !== targetPdf.key) return false;
+          if (
+            read.meta.md5 &&
+            cached.meta.md5 &&
+            read.meta.md5.toLowerCase() !== cached.meta.md5.toLowerCase()
+          ) {
+            return false;
+          }
+
+          const blocksPath = paths().join(root, HOSTED_BLOCKS_FILENAME);
+          if (
+            read.meta.blocksFile === HOSTED_BLOCKS_FILENAME &&
+            (await pathExists(blocksPath))
+          ) {
+            const existingRaw = await readText(blocksPath);
+            if (
+              existingRaw &&
+              parseHostedBlocks(existingRaw, targetPdf.key, read.meta.bodySha1)
+            ) {
+              return false;
+            }
+          }
+
+          const safeResources = cached.resources.filter((r) =>
+            isSafeRelativePath(r.relativePath),
+          );
+          const files = planBundleAssetFiles(
+            hostedAssetToken(cached.meta, safeResources),
+            safeResources,
+          );
+          const remapped = remapBlocksForHostedBundle(
+            cached.blocks,
+            cached.markdown,
+            files,
+          );
+          if (bodySha1(remapped.markdown) !== read.meta.bodySha1) {
+            return false;
+          }
+
+          await writeTextAtomic(
+            blocksPath,
+            serializeHostedBlocks({
+              v: HOSTED_BLOCKS_VERSION,
+              sourceKey: targetPdf.key,
+              bodySha1: read.meta.bodySha1,
+              blocks: remapped.blocks,
+            }),
+          );
+          // Update the first-line header comment with `blocksFile` (leaving the
+          // Markdown body untouched) so the primary file's MD5/mtime change and
+          // Zotero Storage / WebDAV reliably re-zip and sync `glossa-blocks.json`
+          // to other devices.
+          if (read.meta.blocksFile !== HOSTED_BLOCKS_FILENAME) {
+            const nextMeta: HostedBodyMeta = {
+              ...read.meta,
+              blocksFile: HOSTED_BLOCKS_FILENAME,
+            };
+            await writeTextAtomic(
+              bodyPath,
+              serializeBodyMeta(nextMeta) + read.markdown,
+            );
+          }
+          hosted.attachmentSyncState = "to_upload";
+          await hosted.saveTx();
+          return true;
+        });
+        if (wrote) backfilled++;
+      } catch (error) {
+        ztoolkit.log(
+          `[Glossa] hosted blocks backfill skipped for cache ${row.dir}`,
+          error,
+        );
+      }
+    }
+    if (backfilled > 0) {
+      ztoolkit.log(
+        `[Glossa] Backfilled ${HOSTED_BLOCKS_FILENAME} for ${backfilled} hosted Markdown attachment(s)`,
+      );
+    }
+    return backfilled;
+  })().catch((error) => {
+    backfillPromise = undefined;
     throw error;
   }));
 }

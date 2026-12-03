@@ -8,7 +8,10 @@ import { conversations } from "./modules/conversations";
 import { disposeGlossaryWindows } from "./modules/glossaryUI";
 import { initPaddleCloud } from "./modules/markdownPrep/paddle";
 import { initMineruCloud } from "./modules/markdownPrep/mineru";
-import { cleanupLegacyPdfBundlesOnce } from "./modules/markdownPrep/store";
+import {
+  backfillHostedBlocksFromCacheOnce,
+  cleanupLegacyPdfBundlesOnce,
+} from "./modules/markdownPrep/store";
 import {
   disposeMarkdownQueue,
   initMarkdownQueue,
@@ -71,6 +74,9 @@ async function onStartup() {
   }
   void cleanupLegacyPdfBundlesOnce().catch((error) =>
     ztoolkit.log("[Glossa] legacy Markdown cleanup failed", error),
+  );
+  void backfillHostedBlocksFromCacheOnce().catch((error) =>
+    ztoolkit.log("[Glossa] hosted blocks backfill failed", error),
   );
   try {
     initMcpServer();
