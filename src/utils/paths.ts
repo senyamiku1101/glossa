@@ -48,3 +48,8 @@ export function bodyQueueFile() {
 export function bodyStagingDir() {
   return paths().join(bodyDir(), "staging");
 }
+
+/** Local per-model semantic vector index buckets for MCP semantic search. */
+export function semanticDir() {
+  return paths().join(dataDir(), "semantic");
+}

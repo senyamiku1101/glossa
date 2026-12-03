@@ -43,3 +43,13 @@ pref("markdown.mineru.modelVersion", "vlm");
 pref("markdown.mineru.language", "ch");
 pref("markdown.mineru.isOcr", false);
 pref("markdown.mineru.selfHosted", false);
+
+// Local MCP Streamable HTTP server (loopback only, writes off by default).
+pref("mcp.enabled", false);
+pref("mcp.port", 23121);
+pref("mcp.write.enabled", false);
+pref("mcp.write.notesAndTags", false);
+pref("mcp.write.collections", false);
+pref("mcp.write.itemsAndTrash", false);
+pref("mcp.write.glossa", false);
+pref("mcp.semantic.enabled", false);

@@ -346,8 +346,9 @@
     flex-wrap: wrap;
   }
 }
-/* Markdown-only provider cards. */
-[data-panel="markdown"] .glossa-md-card {
+/* Markdown & MCP provider cards. */
+[data-panel="markdown"] .glossa-md-card,
+[data-panel="mcp"] .glossa-md-card {
   padding: 16px;
   margin: 0 0 12px;
   border: 1px solid var(--material-panedivider, #d8d8d8);
@@ -413,6 +414,29 @@
 .glossa-md-actions [role="status"] {
   margin: 0;
   flex: 1;
+}
+.glossa-mcp-subgroups {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-inline-start: 22px;
+}
+.glossa-mcp-subgroups.glossa-mcp-disabled {
+  opacity: 0.55;
+}
+.glossa-mcp-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--glossa-muted);
+}
+.glossa-mcp-status.glossa-mcp-running {
+  color: var(--glossa-ok);
+}
+.glossa-mcp-status.glossa-mcp-error {
+  color: var(--glossa-bad);
+}
+.glossa-mcp-config {
+  min-height: 112px;
 }
 @media (max-width: 480px) {
   .glossa-md-setting {

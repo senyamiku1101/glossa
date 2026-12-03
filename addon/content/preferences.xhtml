@@ -58,6 +58,12 @@
             data-tab="markdown"
             data-l10n-id="pref-tab-markdown"
           ></html:button>
+          <html:button
+            class="glossa-tab"
+            role="tab"
+            data-tab="mcp"
+            data-l10n-id="pref-tab-mcp"
+          ></html:button>
         </html:div>
         <!-- Chat model -->
         <html:div class="glossa-tabpanel" role="tabpanel" data-panel="chat">
@@ -647,6 +653,181 @@
               ></html:button
             ></html:div> </html:section
         ></html:div>
+        <!-- Local MCP server -->
+        <html:div
+          class="glossa-tabpanel"
+          role="tabpanel"
+          data-panel="mcp"
+          hidden="hidden"
+        >
+          <html:section class="glossa-md-card">
+            <html:h3 data-l10n-id="pref-mcp-server-title"></html:h3>
+            <html:p class="glossa-hint" data-l10n-id="pref-mcp-intro"></html:p>
+            <html:label class="glossa-check">
+              <html:input type="checkbox" data-pref="mcp.enabled" />
+              <html:span data-l10n-id="pref-mcp-enabled"></html:span>
+            </html:label>
+            <html:label class="glossa-md-setting">
+              <html:span data-l10n-id="pref-mcp-port"></html:span>
+              <html:div class="glossa-field">
+                <html:input
+                  id="__addonRef__-mcp-port"
+                  class="glossa-number"
+                  type="number"
+                  min="1024"
+                  max="65535"
+                  data-type="int"
+                  data-pref="mcp.port"
+                />
+                <html:code
+                  id="__addonRef__-mcp-endpoint"
+                  class="glossa-final-url"
+                ></html:code>
+              </html:div>
+            </html:label>
+            <html:p
+              id="__addonRef__-mcp-status"
+              class="glossa-mcp-status"
+              role="status"
+            ></html:p>
+            <html:div class="glossa-md-actions">
+              <html:button
+                type="button"
+                id="__addonRef__-mcp-restart"
+                data-l10n-id="pref-mcp-restart"
+              ></html:button>
+              <html:button
+                type="button"
+                id="__addonRef__-mcp-test"
+                data-l10n-id="pref-mcp-test"
+              ></html:button>
+              <html:span
+                id="__addonRef__-mcp-test-result"
+                role="status"
+                class="glossa-hint"
+              ></html:span>
+            </html:div>
+          </html:section>
+
+          <html:section class="glossa-md-card">
+            <html:h3 data-l10n-id="pref-mcp-permissions-title"></html:h3>
+            <html:p
+              class="glossa-hint"
+              data-l10n-id="pref-mcp-permissions-hint"
+            ></html:p>
+            <html:label class="glossa-check">
+              <html:input
+                id="__addonRef__-mcp-write-enabled"
+                type="checkbox"
+                data-pref="mcp.write.enabled"
+              />
+              <html:span data-l10n-id="pref-mcp-write-enabled"></html:span>
+            </html:label>
+            <html:div
+              id="__addonRef__-mcp-write-groups"
+              class="glossa-mcp-subgroups"
+            >
+              <html:label class="glossa-check">
+                <html:input
+                  type="checkbox"
+                  data-pref="mcp.write.notesAndTags"
+                />
+                <html:span data-l10n-id="pref-mcp-write-notes"></html:span>
+              </html:label>
+              <html:label class="glossa-check">
+                <html:input type="checkbox" data-pref="mcp.write.collections" />
+                <html:span
+                  data-l10n-id="pref-mcp-write-collections"
+                ></html:span>
+              </html:label>
+              <html:label class="glossa-check">
+                <html:input
+                  type="checkbox"
+                  data-pref="mcp.write.itemsAndTrash"
+                />
+                <html:span data-l10n-id="pref-mcp-write-items"></html:span>
+              </html:label>
+              <html:label class="glossa-check">
+                <html:input type="checkbox" data-pref="mcp.write.glossa" />
+                <html:span data-l10n-id="pref-mcp-write-glossa"></html:span>
+              </html:label>
+            </html:div>
+          </html:section>
+
+          <html:section class="glossa-md-card">
+            <html:h3 data-l10n-id="pref-mcp-client-title"></html:h3>
+            <html:label class="glossa-md-setting">
+              <html:span data-l10n-id="pref-mcp-client-select"></html:span>
+              <html:select id="__addonRef__-mcp-client">
+                <html:option value="antigravity">Antigravity</html:option>
+                <html:option value="claude-desktop"
+                  >Claude Desktop / Code</html:option
+                >
+                <html:option value="cursor">Cursor</html:option>
+                <html:option value="gemini-cli">Gemini CLI</html:option>
+                <html:option value="cherry-studio">Cherry Studio</html:option>
+                <html:option
+                  value="generic"
+                  data-l10n-id="pref-mcp-client-generic"
+                  >Generic Streamable HTTP</html:option
+                >
+              </html:select>
+            </html:label>
+            <html:textarea
+              id="__addonRef__-mcp-config"
+              class="glossa-code glossa-mcp-config"
+              rows="9"
+              readonly="readonly"
+            ></html:textarea>
+            <html:div class="glossa-md-actions">
+              <html:button
+                type="button"
+                id="__addonRef__-mcp-copy"
+                data-l10n-id="pref-mcp-copy"
+              ></html:button>
+              <html:span
+                id="__addonRef__-mcp-copy-status"
+                role="status"
+                class="glossa-hint"
+              ></html:span>
+            </html:div>
+          </html:section>
+
+          <html:section class="glossa-md-card">
+            <html:h3 data-l10n-id="pref-mcp-semantic-title"></html:h3>
+            <html:p
+              class="glossa-hint"
+              data-l10n-id="pref-mcp-semantic-hint"
+            ></html:p>
+            <html:label class="glossa-check">
+              <html:input type="checkbox" data-pref="mcp.semantic.enabled" />
+              <html:span data-l10n-id="pref-mcp-semantic-enabled"></html:span>
+            </html:label>
+            <html:p
+              id="__addonRef__-mcp-semantic-status"
+              class="glossa-hint"
+              role="status"
+            ></html:p>
+            <html:div class="glossa-md-actions">
+              <html:button
+                type="button"
+                id="__addonRef__-mcp-semantic-build"
+                data-l10n-id="pref-mcp-semantic-build"
+              ></html:button>
+              <html:button
+                type="button"
+                id="__addonRef__-mcp-semantic-cancel"
+                hidden="hidden"
+                data-l10n-id="pref-mcp-semantic-cancel"
+              ></html:button>
+              <html:button
+                type="button"
+                id="__addonRef__-mcp-semantic-clear"
+                data-l10n-id="pref-mcp-semantic-clear"
+              ></html:button>
+            </html:div>
+          </html:section>
+        </html:div>
       </html:div>
     </html:div>
 

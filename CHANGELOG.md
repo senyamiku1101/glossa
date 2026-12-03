@@ -4,6 +4,60 @@ All notable changes to Glossa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- **Built-in local MCP (Model Context Protocol) Streamable HTTP server**
+  (`http://127.0.0.1:23121/mcp`, opt-in in **Settings → Glossa → MCP server**):
+  connect external AI agents (Antigravity, Claude Desktop / Code, Cursor,
+  Gemini CLI, Cherry Studio, or any Streamable HTTP MCP client) directly to
+  Zotero and Glossa with zero external server processes and zero native
+  binaries.
+- **34 clean, orthogonal Glossa MCP tools across 4 capability layers**:
+  - **Read-only library, search, annotations, collections & citations (11
+    tools)**: `libraries_list`, `items_search`, `item_get` (including each
+    PDF's Glossa Markdown conversion status and block counts), `item_content`
+    (automatically prefers Glossa's prepared clean Markdown with 1-based page
+    slicing and falls back to Zotero PDF text), `fulltext_search` (`search`,
+    `list`, `stats`), `collections_list` (flat, filtered, or recursive tree),
+    `collection_get`, `annotations_query`, `citation_styles_list`,
+    `citation_format` (Zotero native CSL citeproc), and `bibliography_export`
+    (Better BibTeX when installed, Zotero native exporters as fallback).
+  - **Permission-gated Zotero write operations (10 tools, OFF by default)**:
+    `note_write` (XSS-safe Markdown-to-Zotero-Note HTML), `tags_update`,
+    `item_update`, `collection_create`, `collection_update` (with circular
+    hierarchy guard), `collection_delete`, `collection_items_update`,
+    `item_create` (`create`, `reparent`, `import_file`),
+    `item_import_identifier` (DOI / arXiv / ISBN / PMID / ADS bibcode via
+    Zotero's native resolver with duplicate skip & `dryRun`), and `item_trash`
+    (trash-only; permanent deletion is strictly disallowed).
+  - **Glossa-exclusive multimodal & research-memory tools (9 tools)**:
+    `body_get` (paginated clean Markdown + heading outline with page numbers),
+    `body_blocks` (structured figures/tables/equations from `blocks.json`,
+    returning native MCP multimodal `image` blocks with multi-figure page
+    pairing and size/count caps), `body_tasks`, `body_convert` (quota-capped
+    PaddleOCR / MinerU enqueue, cancel, retry, delete), `sessions_query`
+    (per-paper and cross-library Glossa chat histories), `glossary_query` /
+    `glossary_write`, and `board_list` / `board_write`.
+  - **Local library-wide semantic search (4 tools, opt-in)**:
+    `semantic_search`, `semantic_similar`, `semantic_status`, and
+    `semantic_index` — reuses Glossa's existing Embedding tab settings and
+    login-manager key with a pure TypeScript Int8-quantized `GLSV` binary
+    vector store (`<Zotero data dir>/glossa/semantic/<model-hash>/`),
+    prioritizing prepared Markdown chunks with hybrid lexical boosting.
+- **Security & Settings UI**: loopback-only `127.0.0.1` socket binding,
+  `Host`/`Origin` DNS-rebinding guards, async backpressure-safe socket writes
+  (`nsIArrayBufferInputStream` + `nsIAsyncOutputStream.asyncWait`) for large
+  multimodal payloads on Linux/macOS/Windows, master + 4 granular write-group
+  toggles (disabled tools are hidden from `tools/list` and blocked on call),
+  one-click client configuration generator, live loopback handshake test, and
+  semantic index management card.
+- **Verification suite**: added `check-mcp-transport.mjs`,
+  `check-mcp-tools-read.mjs`, `check-mcp-tools-write.mjs`,
+  `check-mcp-tools-glossa.mjs`, and `check-mcp-semantic.mjs` to `npm run check`
+  (20 self-check suites total).
+
 ## [0.2.20] - 2026-11-23
 
 ### Added

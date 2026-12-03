@@ -47,6 +47,14 @@ declare namespace _ZoteroTypes {
       "markdown.mineru.language": string;
       "markdown.mineru.isOcr": boolean;
       "markdown.mineru.selfHosted": boolean;
+      "mcp.enabled": boolean;
+      "mcp.port": number;
+      "mcp.write.enabled": boolean;
+      "mcp.write.notesAndTags": boolean;
+      "mcp.write.collections": boolean;
+      "mcp.write.itemsAndTrash": boolean;
+      "mcp.write.glossa": boolean;
+      "mcp.semantic.enabled": boolean;
     };
   }
 }

@@ -18,6 +18,7 @@ import {
   registerMarkdownUI,
   unregisterMarkdownUI,
 } from "./modules/markdownUI";
+import { disposeMcpServer, initMcpServer } from "./modules/mcp/server";
 import { runner } from "./modules/runner";
 import { initPreferencesPane } from "./modules/preferences";
 import {
@@ -71,6 +72,11 @@ async function onStartup() {
   void cleanupLegacyPdfBundlesOnce().catch((error) =>
     ztoolkit.log("[Glossa] legacy Markdown cleanup failed", error),
   );
+  try {
+    initMcpServer();
+  } catch (error) {
+    ztoolkit.log("[Glossa] MCP server init failed", error);
+  }
 
   await Promise.all(
     Zotero.getMainWindows().map((win) => onMainWindowLoad(win)),
@@ -100,6 +106,11 @@ async function onMainWindowUnload(win: Window) {
 
 function onShutdown() {
   runner.stop();
+  try {
+    disposeMcpServer();
+  } catch (error) {
+    ztoolkit.log("[Glossa] MCP server dispose failed", error);
+  }
   chat.dispose();
   try {
     disposeMarkdownUI();

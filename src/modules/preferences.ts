@@ -28,6 +28,19 @@ import {
   resumeQueue,
 } from "./markdownUI";
 import { readSettings } from "./markdownPrep/settings";
+import {
+  generateClientConfig,
+  mcpEndpointUrl,
+  type McpClientId,
+} from "../utils/mcpConfig";
+import {
+  getMcpServerState,
+  restartMcpServer,
+  subscribeMcpState,
+  testMcpLoopback,
+} from "./mcp/server";
+import { buildLibrarySemanticIndex, semanticStore } from "./mcp/semanticStore";
+import { readMcpSettings } from "./mcp/settings";
 import { glossary } from "./glossary";
 import { openGlossaryManager } from "./glossaryUI";
 import {
@@ -65,6 +78,7 @@ class PreferencesPane {
   private modelCache = new Map<string, string[]>();
   private profilesTimer?: number;
   private markdownTestRunning = false;
+  private mcpTestRunning = false;
 
   constructor(private readonly win: Window) {
     this.doc = win.document;
@@ -85,6 +99,7 @@ class PreferencesPane {
     this.initStorage();
     this.initGlossary();
     this.initMarkdown();
+    this.initMcp();
     initTagEditor(this.doc);
     this.refreshDerived();
     this.win.addEventListener("unload", () => this.dispose(), { once: true });
@@ -189,7 +204,11 @@ class PreferencesPane {
     } else if (control.dataset.type === "int") {
       const n = Math.round(Number(control.value));
       const min = isInput(control) && control.min ? Number(control.min) : 1;
-      if (!Number.isFinite(n) || n < min) {
+      const max =
+        isInput(control) && control.max
+          ? Number(control.max)
+          : Number.MAX_SAFE_INTEGER;
+      if (!Number.isFinite(n) || n < min || n > max) {
         this.sync(key);
         return;
       }
@@ -249,6 +268,7 @@ class PreferencesPane {
       DEFAULT_SYSTEM_PROMPT;
     this.scheduleProfiles();
     this.refreshMarkdownState();
+    this.refreshMcpState();
   }
 
   // ---- Markdown provider configuration
@@ -310,6 +330,190 @@ class PreferencesPane {
     } finally {
       this.markdownTestRunning = false;
       button.disabled = false;
+    }
+  }
+
+  // ---- Local MCP server configuration
+
+  private initMcp() {
+    this.el("mcp-client").addEventListener("change", () =>
+      this.refreshMcpConfig(),
+    );
+    this.el("mcp-copy").addEventListener("click", () => {
+      const text = this.el<HTMLTextAreaElement>("mcp-config").value;
+      Zotero.Utilities.Internal.copyTextToClipboard(text);
+      this.el("mcp-copy-status").textContent = getString("mcp-config-copied");
+    });
+    this.el("mcp-restart").addEventListener("click", () => {
+      restartMcpServer();
+      this.refreshMcpState();
+    });
+    this.el("mcp-test").addEventListener("click", () => void this.runMcpTest());
+    this.el("mcp-semantic-build").addEventListener(
+      "click",
+      () => void this.runSemanticBuild(),
+    );
+    this.el("mcp-semantic-cancel").addEventListener("click", () => {
+      semanticStore.cancel();
+    });
+    this.el("mcp-semantic-clear").addEventListener(
+      "click",
+      () => void this.runSemanticClear(),
+    );
+    this.cleanup.push(subscribeMcpState(() => this.refreshMcpState()));
+    this.cleanup.push(
+      semanticStore.subscribe(() => void this.refreshSemanticState()),
+    );
+    this.refreshMcpState();
+  }
+
+  private refreshMcpState() {
+    const endpointEl = this.el("mcp-endpoint");
+    if (!endpointEl) return;
+    const settings = readMcpSettings();
+    const state = getMcpServerState();
+    endpointEl.textContent = mcpEndpointUrl(settings.port);
+
+    const statusEl = this.el("mcp-status");
+    statusEl.classList.remove("glossa-mcp-running", "glossa-mcp-error");
+    if (state.running) {
+      statusEl.classList.add("glossa-mcp-running");
+      statusEl.textContent = getString("mcp-status-running", {
+        args: { url: state.url, count: state.visibleToolCount },
+      });
+    } else if (state.lastError) {
+      statusEl.classList.add("glossa-mcp-error");
+      statusEl.textContent = getString("mcp-status-error", {
+        args: { error: state.lastError },
+      });
+    } else {
+      statusEl.textContent = getString("mcp-status-stopped");
+    }
+
+    const restartBtn = this.el<HTMLButtonElement>("mcp-restart");
+    const testBtn = this.el<HTMLButtonElement>("mcp-test");
+    restartBtn.disabled = !settings.enabled;
+    testBtn.disabled = !state.running || this.mcpTestRunning;
+
+    const groups = this.el("mcp-write-groups");
+    const writeOn = settings.permissions.writeEnabled;
+    groups.classList.toggle("glossa-mcp-disabled", !writeOn);
+    for (const input of groups.querySelectorAll<HTMLInputElement>(
+      'input[type="checkbox"]',
+    )) {
+      input.disabled = !writeOn;
+    }
+
+    this.refreshMcpConfig();
+    void this.refreshSemanticState();
+  }
+
+  private refreshMcpConfig() {
+    const select = this.el<HTMLSelectElement>("mcp-client");
+    const box = this.el<HTMLTextAreaElement>("mcp-config");
+    if (!select || !box) return;
+    const client = (select.value || "antigravity") as McpClientId;
+    box.value = generateClientConfig(client, readMcpSettings().port);
+  }
+
+  private async runMcpTest() {
+    if (this.mcpTestRunning) return;
+    this.mcpTestRunning = true;
+    const button = this.el<HTMLButtonElement>("mcp-test");
+    const result = this.el("mcp-test-result");
+    button.disabled = true;
+    result.textContent = getString("mcp-test-running");
+    try {
+      const outcome = await testMcpLoopback();
+      result.textContent = outcome.ok
+        ? getString("mcp-test-ok", {
+            args: {
+              count: outcome.visibleTools ?? 0,
+              version: outcome.protocolVersion || "2025-03-26",
+            },
+          })
+        : getString("mcp-test-failed", {
+            args: { error: outcome.error || "Unknown error" },
+          });
+    } catch (error) {
+      result.textContent = getString("mcp-test-failed", {
+        args: { error: error instanceof Error ? error.message : String(error) },
+      });
+    } finally {
+      this.mcpTestRunning = false;
+      this.refreshMcpState();
+    }
+  }
+
+  private async refreshSemanticState() {
+    const statusEl = this.el("mcp-semantic-status");
+    const buildBtn = this.el<HTMLButtonElement>("mcp-semantic-build");
+    const cancelBtn = this.el<HTMLButtonElement>("mcp-semantic-cancel");
+    const clearBtn = this.el<HTMLButtonElement>("mcp-semantic-clear");
+    if (!statusEl || !buildBtn || !cancelBtn || !clearBtn) return;
+
+    try {
+      const report = await semanticStore.getStatus();
+      const running = report.progress.running;
+      cancelBtn.hidden = !running;
+      buildBtn.disabled = running || !report.embeddingConfigured;
+      clearBtn.disabled = running || report.indexedItems === 0;
+
+      if (running) {
+        statusEl.textContent = getString("mcp-semantic-progress", {
+          args: {
+            done: report.progress.processed,
+            total: report.progress.total,
+            indexed: report.progress.indexed,
+          },
+        });
+      } else if (!report.embeddingConfigured) {
+        statusEl.textContent = getString("mcp-semantic-unconfigured");
+      } else {
+        statusEl.textContent = getString("mcp-semantic-summary", {
+          args: {
+            model: report.embeddingModel,
+            items: report.indexedItems,
+            chunks: report.chunkCount,
+          },
+        });
+      }
+    } catch (error) {
+      ztoolkit.log("[Glossa MCP] semantic status refresh failed", error);
+    }
+  }
+
+  private async runSemanticBuild() {
+    const statusEl = this.el("mcp-semantic-status");
+    try {
+      const res = await buildLibrarySemanticIndex();
+      statusEl.textContent = getString("mcp-semantic-done", {
+        args: {
+          indexed: res.indexed,
+          skipped: res.skipped,
+          failed: res.failed,
+        },
+      });
+    } catch (error) {
+      statusEl.textContent = getString("mcp-semantic-error", {
+        args: { error: error instanceof Error ? error.message : String(error) },
+      });
+    } finally {
+      await this.refreshSemanticState();
+    }
+  }
+
+  private async runSemanticClear() {
+    const statusEl = this.el("mcp-semantic-status");
+    try {
+      await semanticStore.clear();
+      statusEl.textContent = getString("mcp-semantic-cleared");
+    } catch (error) {
+      statusEl.textContent = getString("mcp-semantic-error", {
+        args: { error: error instanceof Error ? error.message : String(error) },
+      });
+    } finally {
+      await this.refreshSemanticState();
     }
   }
 

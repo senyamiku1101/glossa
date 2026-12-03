@@ -38,6 +38,7 @@ Builds before 0.2.18 pointed at a placeholder repository address, so they cannot
 
 - API keys: Zotero's login manager (`logins.json`, encrypted with the profile's `key4.db`), never in `prefs.js`.
 - Conversations, glossary and translation board: plain local JSON under `<Zotero data directory>/glossa/`; they are not Zotero notes and do not sync.
+- Local MCP server & semantic index (0.3.0): disabled by default; when enabled in **Settings → Glossa → MCP server**, binds strictly to `127.0.0.1` (default port `23121`) with `Host`/`Origin` DNS-rebinding checks and never exposes API keys. All write groups default to off, and permanent deletion is never allowed. Optional library-wide semantic indexes are stored locally under `<Zotero data directory>/glossa/semantic/` using your configured Embedding provider.
 - Prompts and document context leave your machine only to the model provider you configured.
 - PDF bodies: after you configure **PaddleOCR** or **MinerU** in **Settings → Glossa → Paper body**, manual conversion and automatic conversion upload PDFs to the selected service according to your settings; there is no separate upload-permission dialog. API keys are kept in Zotero's login manager as `markdown.cloud.token` and `markdown.mineru.token`. Prepared Markdown attachments and their images use Zotero's native attachment synchronization, including WebDAV; conversations, glossary and board remain local. Glossa adds no server or telemetry. Cancelling a request does not necessarily cancel a job the service already accepted.
 - No telemetry, no license server, no encrypted payloads.
@@ -46,8 +47,9 @@ Builds before 0.2.18 pointed at a placeholder repository address, so they cannot
 
 Zotero 7, 8, 9 and 10 (`strict_min_version` 7.0, `strict_max_version` 10.*). Any host that speaks OpenAI Chat Completions, OpenAI Responses or Anthropic Messages works, including compatible relays.
 
-## Features (v0.2)
+## Features (v0.3)
 
+- **Built-in local MCP server (0.3.0)**: connect external AI agents (Antigravity, Claude Desktop / Code, Cursor, Gemini CLI, Cherry Studio, etc.) directly to Zotero and Glossa over local Streamable HTTP (`http://127.0.0.1:23121/mcp`) with zero external processes or native binaries. Includes 34 orthogonal tools covering library/fulltext/annotation search, collections, CSL/BibTeX export, double-gated write operations (off by default, trash-only), Glossa-exclusive paginated Markdown outlines, native MCP multimodal figure/table images (`blocks.json`), OCR queue control, saved sessions/glossary/board access, and local library-wide semantic search reusing Glossa's Embedding config. Configure and copy ready-to-paste client snippets in **Settings → Glossa → MCP server**.
 - **Item pane chat**: a Glossa section in the item pane, in the library and next to every open PDF (Zotero's official `ItemPaneManager` API)
 - **Floating chat** (`Ctrl+/`, also inside the PDF reader); both views share the item's sessions and stream the same answer
 - **Session history**: a full-height history view with search and recent chats for the current paper; create, switch, rename, delete, or save a conversation as a Zotero note
@@ -126,6 +128,7 @@ See [PRINCIPLES.md](PRINCIPLES.md).
 - 删除译文：每张已完成的译文卡片都有「删除」按钮。确认后会删除该条译文以及产生它的问题；已加入看板的副本会保留。
 - Markdown 正文（0.2.19）：支持 **PaddleOCR** 和 **MinerU** 双服务商，可在设置中测试连接。结果保存为真实的 Zotero Markdown 子附件，标题为 **[Glossa] Body · <PDF文件名>**；独立 PDF 则创建同库、同分类的关联附件。可读的 `.md` 主文件与图片平铺在该 Markdown 附件自己的存储目录中，使用相对链接，随 Zotero / WebDAV 原生附件同步跨设备完整恢复。对话和检索优先读取与源 PDF 精准匹配的正文，缺失时回退到 PDF 文本。早期实验版本遗留在 PDF 目录内的 `glossa-body.md`、`glossa-meta.json` 和严格匹配的 `glossa-asset-…` 文件会自动清理，不触碰 PDF 或其他用户文件。
 - 极简正文工作流：条目和分类右键菜单保留「转换正文 Markdown」与「删除正文 Markdown」，再次转换即可更新正文。主文献库工具栏中的「后台任务」图标打开浮层，提供实时进度、取消、重试、打开附件和清除已完成操作。转换产物同时保存统一页面位置地图，支持公式/段落对齐与多模态图表识别。
+- 内置本地 MCP 服务（0.3.0）：在「设置 → Glossa → MCP 服务」一键开启后，直接以本机回环 Streamable HTTP（默认 `http://127.0.0.1:23121/mcp`，无独立进程、无原生二进制）向 Antigravity、Claude、Cursor、Gemini CLI、Cherry Studio 等外部 Agent 开放 34 个正交工具——涵盖文献/全文/批注/分类/引用检索（全文优先读取 Glossa 清洁 Markdown）、默认关闭的双层门控分组写入（禁止永久删除）、Glossa 专属多模态图表原图直出与目录/队列/会话/术语库/看板互通，以及直接复用「嵌入」页配置的本地全库语义检索；内置六大客户端一键配置生成器。
 - 使用你自己的 API Key（支持 OpenAI Chat / Responses 与 Anthropic 协议，兼容视觉多模态并自动文本降级）。密钥存放在 Zotero 登录管理器里，不写入 `prefs.js`。
 - 每篇文献可保留多个会话；每条回答卡片都支持复制、加入看板、删除，以及卡片右上角按需展开「思考」与「上下文」。看板以暖色便利贴样式贴在会话区顶部，支持 Markdown 渲染与一键重新加入会话。
 - 划词弹窗将「翻译」「整段」「加入会话」和术语库按钮直接并排在 Zotero 高亮色块右侧：译文在弹框内直接流式显示，支持审校模型精译并一键保存为 Zotero 原生高亮批注；悬停在已识别的图、表、公式上可一键「加入会话」或「一键批注」。
@@ -144,6 +147,7 @@ See [PRINCIPLES.md](PRINCIPLES.md).
 
 - 密钥存放在 Zotero 登录管理器，不写入 `prefs.js`。
 - 会话、术语库与翻译看板都是本地 JSON（`<Zotero 数据目录>/glossa/`），不是 Zotero 笔记，也不同步。
+- 本地 MCP 服务与语义索引（0.3.0）：默认关闭；开启后仅绑定 `127.0.0.1` 回环地址并校验 `Host`/`Origin` 防 DNS Rebinding，永不暴露 API Key；写入分组默认全部关闭且禁止永久删除。可选的全库语义向量索引保存在本地 `<Zotero 数据目录>/glossa/semantic/`，按 Embedding 模型分桶隔离。
 - 提示词与文献内容只会发送给你自己配置的模型服务商。
 - PDF 正文：在「设置 → Glossa → 论文正文」配置 **PaddleOCR** 或 **MinerU** 后，手动转换及自动转换按设置将 PDF 上传到所选服务，无需另行授权弹窗。API Key 存于 Zotero 登录管理器的 `markdown.cloud.token` 与 `markdown.mineru.token`。生成的 Markdown 附件及图片随 Zotero 原生附件同步（包括 WebDAV）；会话、术语库与看板仍保留在本地。Glossa 不增加服务器或遥测；取消请求不保证撤销服务端已接受的任务。
 - 没有遥测、没有授权服务器、没有加密模块。
