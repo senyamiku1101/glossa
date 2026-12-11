@@ -475,6 +475,7 @@ same(translationProfiles("collaborative"), {
 // ---- runner flows: request counts, glossary injection, status transitions
 
 const historyModule = await load("src/utils/history.ts");
+const contextMetricsModule = await load("src/utils/contextMetrics.ts");
 const translationUtils = await load("src/utils/translation.ts");
 const END = "[[GLOSSA_TRANSLATION_END]]";
 
@@ -513,6 +514,7 @@ function makeStore(turns = []) {
     active: () => session,
     startPending() {},
     updatePending() {},
+    updatePendingContext() {},
     setPendingStage(key, id, stage) {
       stages.push(stage);
     },
@@ -582,13 +584,28 @@ async function loadRunner({
     "src/modules/runner.ts",
     {
       "../utils/locale": { getString: (key) => key },
+      "../utils/agentLoop": await load("src/utils/agentLoop.ts"),
       "../utils/config": { DEFAULT_SYSTEM_PROMPT: "System" },
+      "../utils/contextMetrics": contextMetricsModule,
       "../utils/history": historyModule,
       "../utils/translation": translationUtils,
+      "./agent/runner": {
+        runAgentTurn: async () => ({
+          text: "",
+          reasoning: "",
+          steps: [],
+          aborted: false,
+          incomplete: "",
+        }),
+      },
       "./conversations": { conversations: store },
       "./glossary": glossaryMock,
       "./llm": { streamChat: llm.streamChat },
-      "./settings": { readActiveConfig: () => chatConfig },
+      "./settings": {
+        readActiveConfig: () => chatConfig,
+        resolveAgentConfig: () => ({ config: chatConfig }),
+        readAgentMaxSteps: () => 10,
+      },
       "./translation": translation,
     },
     { ztoolkit: { log: (...args) => logs.push(args) } },

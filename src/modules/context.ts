@@ -5,6 +5,12 @@ import {
   type ContextItem,
 } from "../utils/contextTray";
 import type { PromptImage } from "../utils/protocol";
+import {
+  scopeConversationKey,
+  scopeLabel,
+  type ResearchScope,
+  type TurnContextAnchor,
+} from "../utils/workspaceScope";
 import { asItem, getActiveReader } from "../utils/reader";
 import {
   cosine,
@@ -23,13 +29,19 @@ import {
 } from "./markdownPrep/store";
 import { getStateForPDF } from "./markdownPrep/queue";
 
-/** What the user is looking at: metadata item plus the PDF to read from. */
+/** What the user is looking at: single item, multi-paper cohort, collection, or full library. */
 export type Target = {
-  /** Conversation key; one conversation per regular item. */
+  /** Conversation key; one conversation per item or workspace scope. */
   key: string;
   label: string;
   item?: Zotero.Item;
   attachment?: Zotero.Item;
+  /** Optional explicit workspace scope for multi-paper / collection / library research. */
+  scope?: ResearchScope;
+  /** Optional 1-based page number the user is currently viewing in the PDF reader. */
+  livePage?: number;
+  /** Immutable context anchor captured for this turn (used for replay grounding & UI tags). */
+  turnContext?: TurnContextAnchor;
 };
 
 export type RenderedPrompt = {
@@ -79,11 +91,35 @@ export function getActiveTarget(): Target {
 }
 
 export function targetFor(item: Zotero.Item, attachment?: Zotero.Item): Target {
+  const label = item.getDisplayTitle();
   return {
     key: `${item.libraryID}/${item.key}`,
-    label: item.getDisplayTitle(),
+    label,
     item,
     attachment,
+    scope: {
+      kind: "item",
+      libraryID: item.libraryID,
+      itemKey: item.key,
+      title: label,
+    },
+  };
+}
+
+export function targetForScope(scope: ResearchScope): Target {
+  if (scope.kind === "item") {
+    const item = Zotero.Items.getByLibraryAndKey(
+      scope.libraryID,
+      scope.itemKey,
+    );
+    if (item && typeof item === "object") {
+      return targetFor(item);
+    }
+  }
+  return {
+    key: scopeConversationKey(scope),
+    label: scopeLabel(scope),
+    scope,
   };
 }
 
@@ -427,14 +463,16 @@ export function rankByKeywords(chunks: string[], query: string, k: number) {
 async function getDocIndex(target: Target): Promise<DocIndex | undefined> {
   const attachment = target.attachment || findPDFAttachment(target.item);
   if (attachment?.isPDFAttachment()) {
+    const settings = readSettings();
     const state = getStateForPDF(attachment);
     const mtime = await attachment.attachmentModificationTime;
-    // The generated body changes independently of the PDF file, so its
-    // identity participates in the index cache key: a re-converted (or
-    // synced/edited/migrated) body must re-index. The bundle body file's own
-    // size/mtime is included so even a journal-less WebDAV download re-indexes.
-    const hostedTag = await getBodyCacheTag(attachment, state);
-    const cacheKey = `${attachment.libraryID}/${attachment.key}@${mtime ?? 0}${hostedTag}`;
+    // The generated body changes independently of the PDF file, and toggling
+    // `readContext` switches between Markdown and raw PDF extraction; both
+    // must participate in the cache key.
+    const hostedTag = settings.readContext
+      ? await getBodyCacheTag(attachment, state)
+      : "";
+    const cacheKey = `${attachment.libraryID}/${attachment.key}@${mtime ?? 0}:${settings.readContext ? "md" : "pdf"}|${hostedTag}`;
     const hit = indexCache.get(cacheKey);
     if (hit) {
       // refresh LRU position
@@ -446,7 +484,6 @@ async function getDocIndex(target: Target): Promise<DocIndex | undefined> {
     // matches the current source file. A stale/missing/invalid bundle falls back
     // to a legacy body, then to the existing extractor below; this read path
     // never uploads anything and never writes.
-    const settings = readSettings();
     if (settings.readContext) {
       const hosted = await readBodyForContext(attachment, {
         legacyAttachmentKey: state?.hostedAttachmentKey,

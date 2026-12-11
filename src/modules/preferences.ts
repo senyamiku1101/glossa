@@ -6,22 +6,28 @@ import { getSecret, setSecret, type SecretName } from "../utils/secrets";
 import {
   CHAT_PRESETS,
   DEFAULT_SYSTEM_PROMPT,
-  EMBED_MODEL_PRESETS,
   EMBED_PRESETS,
-  MODEL_PRESETS,
+  resolveProviderUrlForProtocol,
   type ChatPreset,
   type Profile,
+  type Protocol,
 } from "../utils/config";
 import {
   chatUrl,
   detectProtocol,
+  embedModelsUrl,
   embeddingsUrl,
   looksLikeFullUrl,
   modelsUrl,
   parseExtraParams,
   stripEndpointUrl,
 } from "../utils/protocol";
-import { listModels, testConnection, type TestKind } from "./llm";
+import {
+  listEmbedModels,
+  listModels,
+  testConnection,
+  type TestKind,
+} from "./llm";
 import {
   testCurrentProviderConnection,
   convertCurrentPdfInteractive,
@@ -50,8 +56,10 @@ import {
   matchingProfileId,
   overwriteProfile,
   readActiveConfig,
+  readAgentWritePolicy,
   readConfig,
   renameProfile,
+  resolveAgentConfig,
   resolveProfile,
   saveCurrentAs,
 } from "./settings";
@@ -85,6 +93,8 @@ class PreferencesPane {
     this.root = this.doc.getElementById(`${ref}-preferences`)!;
   }
 
+  private switchTopTab?: (name: string) => void;
+
   init() {
     this.initTabs();
     this.bindPrefs();
@@ -94,6 +104,7 @@ class PreferencesPane {
     this.initUrlControls();
     this.initMenus();
     this.initProfiles();
+    this.initAgentProfile();
     this.initTranslationProfiles();
     this.initTest();
     this.initStorage();
@@ -105,49 +116,74 @@ class PreferencesPane {
     this.win.addEventListener("unload", () => this.dispose(), { once: true });
   }
 
-  /** One settings panel visible at a time; the tabs switch between them. */
+  /** Primary functional tabs + inner Chat/Embeddings sub-tabs inside Models. */
   private initTabs() {
-    const tabs = [...this.root.querySelectorAll<HTMLElement>(".glossa-tab")];
-    const panels = [
-      ...this.root.querySelectorAll<HTMLElement>(".glossa-tabpanel"),
-    ];
-    const show = (name: string) => {
-      for (const tab of tabs) {
-        const active = tab.dataset.tab === name;
-        tab.setAttribute("aria-selected", String(active));
-        // Roving tabindex: Tab reaches the active tab, arrows move inside.
-        tab.tabIndex = active ? 0 : -1;
-      }
-      for (const panel of panels) panel.hidden = panel.dataset.panel !== name;
-    };
-    const activate = (tab: HTMLElement) => {
-      show(tab.dataset.tab || "chat");
-      tab.focus();
-    };
-    tabs.forEach((tab, index) => {
-      const name = tab.dataset.tab || "chat";
-      tab.id = `${ref}-tab-${name}`;
-      tab.setAttribute("aria-controls", `${ref}-panel-${name}`);
-      tab.addEventListener("click", () => show(name));
-      tab.addEventListener("keydown", (event: Event) => {
-        const key = event as KeyboardEvent;
-        let next = -1;
-        if (key.key === "ArrowRight") next = (index + 1) % tabs.length;
-        else if (key.key === "ArrowLeft")
-          next = (index - 1 + tabs.length) % tabs.length;
-        else if (key.key === "Home") next = 0;
-        else if (key.key === "End") next = tabs.length - 1;
-        if (next < 0) return;
-        key.preventDefault();
-        activate(tabs[next]);
+    const wireTabGroup = (
+      tabs: HTMLElement[],
+      panels: HTMLElement[],
+      tabAttr: "topTab" | "tab",
+      panelAttr: "topPanel" | "panel",
+      prefix: string,
+      fallback: string,
+    ) => {
+      const show = (name: string) => {
+        for (const tab of tabs) {
+          const active = tab.dataset[tabAttr] === name;
+          tab.setAttribute("aria-selected", String(active));
+          tab.tabIndex = active ? 0 : -1;
+        }
+        for (const panel of panels) {
+          panel.hidden = panel.dataset[panelAttr] !== name;
+        }
+      };
+      const activate = (tab: HTMLElement) => {
+        show(tab.dataset[tabAttr] || fallback);
+        tab.focus();
+      };
+      tabs.forEach((tab, index) => {
+        const name = tab.dataset[tabAttr] || fallback;
+        tab.id = `${ref}-${prefix}-${name}`;
+        tab.setAttribute("aria-controls", `${ref}-${prefix}-panel-${name}`);
+        tab.addEventListener("click", () => show(name));
+        tab.addEventListener("keydown", (event: Event) => {
+          const key = event as KeyboardEvent;
+          let next = -1;
+          if (key.key === "ArrowRight") next = (index + 1) % tabs.length;
+          else if (key.key === "ArrowLeft")
+            next = (index - 1 + tabs.length) % tabs.length;
+          else if (key.key === "Home") next = 0;
+          else if (key.key === "End") next = tabs.length - 1;
+          if (next < 0) return;
+          key.preventDefault();
+          activate(tabs[next]);
+        });
       });
-    });
-    for (const panel of panels) {
-      const name = panel.dataset.panel || "chat";
-      panel.id = `${ref}-panel-${name}`;
-      panel.setAttribute("aria-labelledby", `${ref}-tab-${name}`);
-    }
-    show("chat");
+      for (const panel of panels) {
+        const name = panel.dataset[panelAttr] || fallback;
+        panel.id = `${ref}-${prefix}-panel-${name}`;
+        panel.setAttribute("aria-labelledby", `${ref}-${prefix}-${name}`);
+      }
+      show(fallback);
+      return show;
+    };
+
+    this.switchTopTab = wireTabGroup(
+      [...this.root.querySelectorAll<HTMLElement>(".glossa-top-tab")],
+      [...this.root.querySelectorAll<HTMLElement>(".glossa-top-panel")],
+      "topTab",
+      "topPanel",
+      "top",
+      "models",
+    );
+
+    wireTabGroup(
+      [...this.root.querySelectorAll<HTMLElement>(".glossa-tab")],
+      [...this.root.querySelectorAll<HTMLElement>(".glossa-tabpanel")],
+      "tab",
+      "panel",
+      "tab",
+      "chat",
+    );
   }
 
   private dispose() {
@@ -267,8 +303,33 @@ class PreferencesPane {
     this.el<HTMLTextAreaElement>("api-system").placeholder =
       DEFAULT_SYSTEM_PROMPT;
     this.scheduleProfiles();
+    this.renderAgentProfile();
+    this.refreshAgentWriteState();
     this.refreshMarkdownState();
     this.refreshMcpState();
+  }
+
+  private refreshAgentWriteState() {
+    const policy = readAgentWritePolicy();
+    const sub = this.el("agent-write-sub");
+    if (sub) {
+      sub.classList.toggle("glossa-mcp-disabled", !policy.enabled);
+      for (const input of sub.querySelectorAll<HTMLInputElement>(
+        'input[type="checkbox"]',
+      )) {
+        input.disabled = !policy.enabled;
+      }
+    }
+    const pill = this.el("agent-cap-safety");
+    if (pill) {
+      pill.textContent = getString(
+        policy.enabled
+          ? policy.allowDestructive
+            ? "agent-cap-write-destructive"
+            : "agent-cap-write-gated"
+          : "agent-cap-readonly",
+      );
+    }
   }
 
   // ---- Markdown provider configuration
@@ -360,6 +421,9 @@ class PreferencesPane {
       "click",
       () => void this.runSemanticClear(),
     );
+    this.el("mcp-semantic-goto")?.addEventListener("click", () => {
+      this.switchTopTab?.("agent");
+    });
     this.cleanup.push(subscribeMcpState(() => this.refreshMcpState()));
     this.cleanup.push(
       semanticStore.subscribe(() => void this.refreshSemanticState()),
@@ -447,6 +511,7 @@ class PreferencesPane {
 
   private async refreshSemanticState() {
     const statusEl = this.el("mcp-semantic-status");
+    const mirrorEl = this.el("mcp-semantic-mirror");
     const buildBtn = this.el<HTMLButtonElement>("mcp-semantic-build");
     const cancelBtn = this.el<HTMLButtonElement>("mcp-semantic-cancel");
     const clearBtn = this.el<HTMLButtonElement>("mcp-semantic-clear");
@@ -459,8 +524,9 @@ class PreferencesPane {
       buildBtn.disabled = running || !report.embeddingConfigured;
       clearBtn.disabled = running || report.indexedItems === 0;
 
+      let summary: string;
       if (running) {
-        statusEl.textContent = getString("mcp-semantic-progress", {
+        summary = getString("mcp-semantic-progress", {
           args: {
             done: report.progress.processed,
             total: report.progress.total,
@@ -468,9 +534,9 @@ class PreferencesPane {
           },
         });
       } else if (!report.embeddingConfigured) {
-        statusEl.textContent = getString("mcp-semantic-unconfigured");
+        summary = getString("mcp-semantic-unconfigured");
       } else {
-        statusEl.textContent = getString("mcp-semantic-summary", {
+        summary = getString("mcp-semantic-summary", {
           args: {
             model: report.embeddingModel,
             items: report.indexedItems,
@@ -478,6 +544,8 @@ class PreferencesPane {
           },
         });
       }
+      statusEl.textContent = summary;
+      if (mirrorEl) mirrorEl.textContent = summary;
     } catch (error) {
       ztoolkit.log("[Glossa MCP] semantic status refresh failed", error);
     }
@@ -568,10 +636,27 @@ class PreferencesPane {
         url: url.value,
       });
     });
-    // A typed endpoint names its protocol; follow it.
+    // A typed endpoint or provider path names its protocol; follow it.
     url.addEventListener("change", () => {
       const detected = detectProtocol(url.value);
       if (detected) setPref("api.protocol", detected);
+    });
+    // Switching protocol while on a known provider auto-maps its Base URL
+    // (e.g. DeepSeek `.../anthropic` <-> root) while leaving custom URLs intact.
+    const protocol = this.el<HTMLSelectElement>("api-protocol");
+    protocol?.addEventListener("change", () => {
+      const cfg = readConfig();
+      const nextProtocol = protocol.value as Protocol;
+      if (cfg.urlMode === "base") {
+        const mapped = resolveProviderUrlForProtocol(cfg.url, nextProtocol);
+        if (mapped && mapped.url !== cfg.url) {
+          setPref("api.url", mapped.url);
+          setPref("api.urlMode", mapped.urlMode);
+        }
+      }
+      if (nextProtocol === "anthropic-messages") {
+        setPref("api.temperature.enabled", false);
+      }
     });
     const toggle = this.el<HTMLInputElement>("api-url-full");
     toggle.addEventListener("change", () => {
@@ -592,7 +677,7 @@ class PreferencesPane {
       this.openMenu(
         presets,
         CHAT_PRESETS.map((preset) => ({
-          label: `${preset.name}  ·  ${preset.url}`,
+          label: `${preset.name}  ·  ${protocolShortName(preset.protocol)}  ·  ${preset.url}`,
           onCommand: () => applyChatPreset(preset),
         })),
       ),
@@ -607,45 +692,87 @@ class PreferencesPane {
         })),
       ),
     );
-    const embedModel = this.el("embed-model-presets");
-    embedModel.addEventListener("click", () =>
-      this.openMenu(
-        embedModel,
-        EMBED_MODEL_PRESETS.map((model) => ({
-          label: model,
-          onCommand: () => setPref("embed.model", model),
-        })),
-      ),
+    const embedModels = this.el<HTMLButtonElement>("embed-model-list");
+    embedModels?.addEventListener(
+      "click",
+      () => void this.openEmbedModelMenu(embedModels),
     );
     const models = this.el<HTMLButtonElement>("api-model-list");
     models.addEventListener("click", () => void this.openModelMenu(models));
   }
 
-  private async openModelMenu(anchor: HTMLButtonElement) {
+  private async openModelMenu(anchor: HTMLButtonElement, forceRefresh = false) {
     const cfg = readActiveConfig();
-    const cacheKey = `${modelsUrl(cfg)}|${cfg.keys.api}`;
+    const cacheKey = `chat|${modelsUrl(cfg)}|${cfg.keys.api}`;
+    await this.openFetchedModelMenu(
+      anchor,
+      cacheKey,
+      () => listModels(cfg),
+      (model) => setPref("api.model", model),
+      forceRefresh,
+    );
+  }
+
+  private async openEmbedModelMenu(
+    anchor: HTMLButtonElement,
+    forceRefresh = false,
+  ) {
+    const cfg = readActiveConfig();
+    const url = embedModelsUrl(cfg);
+    if (!url) {
+      this.openMenu(anchor, [
+        { label: getString("models-failed"), disabled: true },
+      ]);
+      return;
+    }
+    const cacheKey = `embed|${url}|${cfg.keys.embed || cfg.keys.api}`;
+    await this.openFetchedModelMenu(
+      anchor,
+      cacheKey,
+      () => listEmbedModels(cfg),
+      (model) => setPref("embed.model", model),
+      forceRefresh,
+    );
+  }
+
+  private async openFetchedModelMenu(
+    anchor: HTMLButtonElement,
+    cacheKey: string,
+    fetcher: () => Promise<string[]>,
+    onPick: (model: string) => void,
+    forceRefresh = false,
+  ) {
     const items: MenuItem[] = [];
-    let fetched = this.modelCache.get(cacheKey);
+    let fetched = forceRefresh ? undefined : this.modelCache.get(cacheKey);
+    let failed = false;
     if (!fetched) {
       anchor.disabled = true;
       try {
-        fetched = await listModels(cfg);
+        fetched = await fetcher();
         this.modelCache.set(cacheKey, fetched);
       } catch (error) {
+        failed = true;
         ztoolkit.log("[Glossa] model list failed", error);
         items.push({ label: getString("models-failed"), disabled: true });
       } finally {
         anchor.disabled = false;
       }
     }
-    const pick = (model: string) => () => setPref("api.model", model);
-    for (const model of fetched || []) {
-      items.push({ label: model, onCommand: pick(model) });
+    if (!failed) {
+      if (fetched && fetched.length > 0) {
+        for (const model of fetched) {
+          items.push({ label: model, onCommand: () => onPick(model) });
+        }
+        items.push("separator");
+      } else {
+        items.push({ label: getString("models-empty"), disabled: true });
+      }
     }
-    items.push("separator");
-    for (const model of MODEL_PRESETS) {
-      items.push({ label: model, onCommand: pick(model) });
-    }
+    items.push({
+      label: getString("models-refresh"),
+      onCommand: () =>
+        void this.openFetchedModelMenu(anchor, cacheKey, fetcher, onPick, true),
+    });
     this.openMenu(anchor, items);
   }
 
@@ -852,6 +979,78 @@ class PreferencesPane {
 
   private alert(text: string) {
     Services.prompt.alert(this.win as any, "Glossa", text);
+  }
+
+  // ---- Research Agent dedicated profile
+
+  private initAgentProfile() {
+    const select = this.el<HTMLSelectElement>("agent-profile");
+    if (!select) return;
+    select.addEventListener("change", () => {
+      setPref("agent.profile", select.value);
+      this.renderAgentProfile();
+    });
+    for (const key of [
+      "profiles",
+      "profiles.active",
+      "agent.profile",
+      "api.model",
+      "api.protocol",
+    ]) {
+      const symbol = Zotero.Prefs.registerObserver(
+        `${PREFIX}.${key}`,
+        () => this.renderAgentProfile(),
+        true,
+      );
+      this.cleanup.push(() => Zotero.Prefs.unregisterObserver(symbol));
+    }
+    this.renderAgentProfile();
+  }
+
+  private renderAgentProfile() {
+    const select = this.el<HTMLSelectElement>("agent-profile");
+    const status = this.el("agent-profile-status");
+    if (!select || !status) return;
+    const profiles = getProfiles();
+    const stored = String(getPref("agent.profile") || "");
+    const exists = Boolean(stored) && profiles.some((p) => p.id === stored);
+    while (select.options.length > 1) select.remove(1);
+    for (const profile of profiles) {
+      ztoolkit.UI.appendElement(
+        {
+          tag: "option",
+          namespace: "html",
+          properties: {
+            value: profile.id,
+            textContent: `${profile.name} (${profile.config.model} · ${profile.config.protocol})`,
+          },
+        },
+        select,
+      );
+    }
+    select.value = exists ? stored : "";
+
+    const resolved = resolveAgentConfig();
+    status.classList.toggle("glossa-error", Boolean(resolved.missingProfileId));
+    status.classList.toggle("glossa-hint", !resolved.missingProfileId);
+    if (resolved.missingProfileId) {
+      status.textContent = getString("agent-profile-missing");
+    } else if (resolved.profileName) {
+      status.textContent = getString("agent-profile-selected-info", {
+        args: {
+          name: resolved.profileName,
+          model: resolved.config.model,
+          protocol: resolved.config.protocol,
+        },
+      });
+    } else {
+      status.textContent = getString("agent-profile-active-info", {
+        args: {
+          model: resolved.config.model,
+          protocol: resolved.config.protocol,
+        },
+      });
+    }
   }
 
   // ---- collaborative translation profiles
@@ -1230,6 +1429,12 @@ const MARKDOWN_TEST_KEYS: Record<string, string> = {
 
 function markdownTestLabel(detail: string): string {
   return getString(MARKDOWN_TEST_KEYS[detail] || "markdown-test-unknown");
+}
+
+function protocolShortName(protocol: Protocol): string {
+  if (protocol === "openai-responses") return "Responses";
+  if (protocol === "anthropic-messages") return "Messages";
+  return "Chat";
 }
 
 function applyChatPreset(preset: ChatPreset) {

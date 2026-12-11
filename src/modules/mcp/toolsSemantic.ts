@@ -336,14 +336,36 @@ export function createSemanticTools(
           !(it as any).deleted &&
           (it.isRegularItem?.() || (it.isPDFAttachment?.() && !it.parentKey)),
       );
-      const batch = eligible.slice(0, maxItems);
+      // When indexing a library/collection without explicit itemKeys and
+      // without `force`, prioritize unindexed items first so repeated batched
+      // calls advance cleanly past `maxItems` across large libraries.
+      let ordered = eligible;
+      let unindexedRemaining: number | undefined;
+      if (!itemKeys?.length && !force) {
+        const indexedKeys = await store.getIndexedItemKeys(libraryID);
+        const unindexed: Zotero.Item[] = [];
+        const alreadyIndexed: Zotero.Item[] = [];
+        for (const it of eligible) {
+          if (indexedKeys.has(`${it.libraryID}/${it.key}`)) {
+            alreadyIndexed.push(it);
+          } else {
+            unindexed.push(it);
+          }
+        }
+        ordered = [...unindexed, ...alreadyIndexed];
+        unindexedRemaining = Math.max(0, unindexed.length - maxItems);
+      }
+      const batch = ordered.slice(0, maxItems);
       const summary = await store.indexItems({ items: batch, force });
 
       return jsonToolResult({
         action: "index",
         libraryID,
         ...summary,
-        remainingCandidates: Math.max(0, eligible.length - batch.length),
+        remainingCandidates:
+          unindexedRemaining !== undefined
+            ? unindexedRemaining
+            : Math.max(0, ordered.length - batch.length),
       });
     },
   };

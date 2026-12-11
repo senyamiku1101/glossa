@@ -325,10 +325,13 @@ const helpers = await loadCjs(
   { Zotero: mockZotero },
 );
 
+const referenceMatchUtil = await loadCjs("src/utils/referenceMatch.ts");
+
 const toolsReadMod = await loadCjs(
   "src/modules/mcp/toolsRead.ts",
   {
     "../../utils/mcpProtocol": mcpProtocol,
+    "../../utils/referenceMatch": referenceMatchUtil,
     "../../utils/paths": { io: () => ({ exists: async () => false }) },
     "../pdf": { getPDFPlainText: async () => "" },
     "../markdownPrep/queue": { getStateForPDF: () => undefined },
@@ -453,7 +456,7 @@ const listed = JSON.parse(
     )
   ).body,
 ).result.tools;
-assert.equal(listed.length, 11);
+assert.equal(listed.length, 12);
 assert.ok(listed.every((t) => t.annotations?.readOnlyHint === true));
 
 // 1. libraries_list
@@ -671,6 +674,36 @@ assert.ok(listed.every((t) => t.annotations?.readOnlyHint === true));
   assert.equal(yamlNoBbt.payload.error.code, "UNAVAILABLE");
 }
 
+// 12. references_match (batch matching + readiness enrichment)
+{
+  const res = await callTool("references_match", {
+    references: [
+      {
+        refId: "[1]",
+        title: "Boundary Layer Turbulence in Transonic Flow",
+        authors: "Zhang, Alice; Li, Bob",
+        year: "2024",
+      },
+      {
+        refId: "[2]",
+        title: "Unrelated Absent Reference Paper",
+        year: "2025",
+      },
+    ],
+  });
+  assert.equal(res.isError, false);
+  assert.equal(res.payload.data.summary.total, 2);
+  assert.equal(res.payload.data.summary.matchedCount, 1);
+  assert.equal(res.payload.data.summary.unmatchedCount, 1);
+  assert.equal(res.payload.data.results[0].match.itemKey, "ITEM0001");
+  assert.equal(res.payload.data.results[0].match.hasPdf, true);
+  assert.equal(res.payload.data.results[0].match.glossaBodyReady, true);
+  assert.equal(
+    res.payload.data.results[0].match.link,
+    "glossa://item/1/ITEM0001",
+  );
+}
+
 console.log(
-  "MCP read tools: all 11 Phase 1 tools verified (libraries, search, metadata+glossaBody, Markdown-first content+page slicing, fulltext search/stats, collection tree, annotations, CSL citations, BBT/native bibliography export)",
+  "MCP read tools: all 12 read tools verified (libraries, search, metadata+glossaBody, Markdown-first content+page slicing, fulltext search/stats, collection tree, annotations, CSL citations, BBT/native bibliography export, batch references_match)",
 );

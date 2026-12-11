@@ -4,6 +4,91 @@ All notable changes to Glossa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-11
+
+### Added
+
+- **Built-in Zotero Research Agent**: multi-step streaming tool-calling Agent
+  inside Zotero across OpenAI Responses, Anthropic Messages, and OpenAI Chat
+  Completions (with dedicated optional `agent.profile` override and configurable
+  max step limit). Toggle **Agent** directly in the composer to let Glossa
+  autonomously search within papers (`body_search`, `body_get`, `body_blocks`
+  with multimodal figure inspection), batch-match bibliographies against your
+  Zotero library (`references_match`), find related literature
+  (`semantic_search`, `semantic_similar`, `items_search`, `fulltext_search`),
+  and organize notes, tags, collections, glossary entries, and citations.
+- **Inline write-approval workflow**: all Agent write actions pause cleanly
+  inside the conversation with structured diff/preview cards, per-item
+  checkboxes, destructive-action warnings, batch deduplication, and `batchId`
+  verification before any Zotero write runs sequentially. Executed write audit
+  steps are preserved even if a subsequent model call fails.
+- **Persistent global Glossa dock across Zotero**: a unified, resizable dock
+  mounted beside Zotero's native right sidebar that stays open and undisturbed
+  when switching between the main library and PDF reader tabs, with clean
+  relocation of Zotero's context-pane reopen button when the native sidebar is
+  collapsed.
+- **WYSIWYG cross-paper grounding & multi-scope pinning**: pin multiple papers,
+  multiple collections, or multiple libraries simultaneously via `+ Scope`.
+  Session system prompts stay static while each user turn records an immutable
+  `<turn_context>` anchor and clickable `📄` source tag—so switching papers
+  mid-conversation never confuses earlier answers, and Agent searches never
+  silently mutate your session scope.
+- **Item-bound page citations (`glossa://item/<lib>/<key>?page=N`)**: Agent page
+  citations bind deterministically to the paper they came from (with legacy
+  bare `glossa://page/N` fallback tied to the originating turn's paper),
+  jumping straight to the right PDF and page even after switching tabs.
+- **Live Context Occupancy pill & Context Inspector**: real-time token readout
+  in the composer (showing provider API `usage` when available, or multilingual
+  estimates) expanding into a detailed breakdown of system prompt, tool schema
+  weights, history window inclusion/trimming, staged drafts, and per-round tool
+  calls.
+- **Expanded MCP capability (36 tools)**: added `body_search` (intra-paper
+  fulltext/Markdown search with page and heading anchors) and `references_match`
+  (batch DOI/arXiv/ISBN/title fuzzy matching against Zotero libraries), plus
+  `body_get(tail=true)` for fast References inspection.
+- **Verification suite**: added `scripts/check-agent-protocol.mjs` and
+  `scripts/check-agent-tools.mjs` (22 self-check suites total in
+  `npm run check`).
+
+### Changed
+
+- **Redesigned Settings UI**: unified Chat & Embedding tabs, cleaned up URL and
+  protocol selection logic, added dedicated Agent settings (enable toggle,
+  dedicated profile, max steps, write & destructive-write gates), and replaced
+  hardcoded model preset lists with live provider model fetching and direct
+  model input.
+- **Long-chat rendering & persistence optimization**: routed live step, context,
+  and approval updates through targeted `"pending"` events instead of full
+  transcript rebuilds; added a lightweight context-pill fast path when the
+  Inspector drawer is closed; coalesced rapid conversation writes per bucket
+  with `retryStorage()` recovery; and batched local semantic vector writes to
+  avoid per-item array copies.
+
+### Fixed
+
+- **Streaming & tool-calling safety**: detected truncated SSE streams and
+  unclosed tool blocks across all three protocols (suppressing partial tool
+  execution), propagated non-streaming `incomplete` status, added a 10-minute
+  wall-clock cap and `xhr.onprogress` cleanup, and restricted automatic
+  image-stripping fallback strictly to multimodal-unsupported errors (never
+  retrying 401/429/5xx/timeout errors).
+- **Responsive cancellation & bounded concurrency**: capped Agent read-tool
+  concurrency at 3 and raced read batches against `Stop` so clicking Stop
+  unblocks the UI immediately without leaking late callbacks.
+- **Context & session isolation**: fixed `contextMetrics` history-window
+  off-by-one mismatch against `buildHistory`, evicted older tool-round images
+  from multi-step replay under a conservative input budget, isolated per-session
+  drafts and staged context items cleanly across session switches, and prevented
+  `createSession` from silently reusing empty sessions with custom titles or
+  pinned scopes.
+- **Local storage, reader memory, and cache correctness**: fixed PDF reader
+  overlay/toolbar teardown on tab close (`unload`/`pagehide`), serialized
+  Markdown conversion commits with `deleteBodyForPDF`, guarded cold concurrent
+  semantic `indexItems`/`clear` calls with atomic revision snapshots, checked
+  asset size before reading image bytes in `readPreparedAsset`, included
+  `readContext` in `getDocIndex` cache keys, and enforced Markdown freshness
+  checks and FNV-1a fulltext hashing in semantic indexing and `body_search`.
+
 ## [0.3.1] - 2026-12-03
 
 ### Added

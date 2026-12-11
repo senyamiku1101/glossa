@@ -115,9 +115,22 @@ function bucketDir(hash: string): string {
   return paths().join(semanticDir(), hash);
 }
 
-async function defaultReadBucketFiles(hash: string) {
-  const dir = bucketDir(hash);
-  if (!(await io().exists(dir))) return {};
+const REVISION_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
+
+function fnv1aHex(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+async function readSnapshotDir(dir: string): Promise<{
+  manifestRaw?: string;
+  chunksBytes?: Uint8Array;
+  centroidsBytes?: Uint8Array;
+}> {
   const mPath = paths().join(dir, "manifest.json");
   const cPath = paths().join(dir, "chunks.glsv");
   const ePath = paths().join(dir, "centroids.glsv");
@@ -133,6 +146,35 @@ async function defaultReadBucketFiles(hash: string) {
     io().read(ePath),
   ]);
   return { manifestRaw, chunksBytes, centroidsBytes };
+}
+
+async function readCurrentRevision(dir: string): Promise<string | undefined> {
+  const pointerPath = paths().join(dir, "current.json");
+  if (!(await io().exists(pointerPath))) return undefined;
+  try {
+    const parsed = JSON.parse(await io().readUTF8(pointerPath));
+    const rev = typeof parsed?.rev === "string" ? parsed.rev : "";
+    return REVISION_ID_RE.test(rev) ? rev : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function defaultReadBucketFiles(hash: string) {
+  const dir = bucketDir(hash);
+  if (!(await io().exists(dir))) return {};
+  const rev = await readCurrentRevision(dir);
+  if (rev) {
+    const revDir = paths().join(dir, `rev_${rev}`);
+    if (await io().exists(revDir)) {
+      const snap = await readSnapshotDir(revDir);
+      if (snap.manifestRaw && snap.chunksBytes && snap.centroidsBytes) {
+        return snap;
+      }
+    }
+  }
+  // Fallback to legacy root layout for seamless upgrades.
+  return await readSnapshotDir(dir);
 }
 
 async function writeAtomicText(path: string, text: string): Promise<void> {
@@ -163,17 +205,34 @@ async function defaultWriteBucketFiles(
     createAncestors: true,
     ignoreExisting: true,
   });
+  const prevRev = await readCurrentRevision(dir);
+  const rev = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const revDir = paths().join(dir, `rev_${rev}`);
+  await io().makeDirectory(revDir, {
+    createAncestors: true,
+    ignoreExisting: true,
+  });
   await Promise.all([
-    writeAtomicBytes(paths().join(dir, "chunks.glsv"), payload.chunksBytes),
+    writeAtomicBytes(paths().join(revDir, "chunks.glsv"), payload.chunksBytes),
     writeAtomicBytes(
-      paths().join(dir, "centroids.glsv"),
+      paths().join(revDir, "centroids.glsv"),
       payload.centroidsBytes,
     ),
+    writeAtomicText(paths().join(revDir, "manifest.json"), payload.manifestRaw),
   ]);
+  // Atomically switch the active snapshot pointer only after all 3 files land.
   await writeAtomicText(
-    paths().join(dir, "manifest.json"),
-    payload.manifestRaw,
+    paths().join(dir, "current.json"),
+    JSON.stringify({ rev }),
   );
+  if (prevRev && prevRev !== rev) {
+    await io()
+      .remove(paths().join(dir, `rev_${prevRev}`), {
+        recursive: true,
+        ignoreAbsent: true,
+      })
+      .catch(() => {});
+  }
 }
 
 async function defaultRemoveBucketFiles(hash: string): Promise<void> {
@@ -218,7 +277,9 @@ function getChildPdfs(item: Zotero.Item): Zotero.Item[] {
 export class SemanticStore {
   private readonly deps: SemanticStoreDeps;
   private bucket?: LoadedBucket;
+  private loadingBucket?: { hash: string; promise: Promise<LoadedBucket> };
   private indexing = false;
+  private clearing = false;
   private cancelFlag = false;
   private progress: SemanticProgress = {
     running: false,
@@ -297,25 +358,51 @@ export class SemanticStore {
     if (this.bucket && this.bucket.hash === hash) {
       return { config, configured, bucket: this.bucket };
     }
-    const files = await this.deps.readBucketFiles(hash);
-    if (files.manifestRaw && files.chunksBytes && files.centroidsBytes) {
-      const manifest = parseSemanticManifest(files.manifestRaw);
-      const chunks = decodeVectorStore(files.chunksBytes);
-      const centroids = decodeVectorStore(files.centroidsBytes);
-      if (
-        manifest &&
-        chunks &&
-        centroids &&
-        manifest.identity === identity &&
-        chunks.count === manifest.chunks.length &&
-        centroids.count === manifest.items.length
-      ) {
-        this.bucket = { identity, hash, manifest, chunks, centroids };
-        return { config, configured, bucket: this.bucket };
+    if (this.loadingBucket && this.loadingBucket.hash === hash) {
+      const bucket = await this.loadingBucket.promise;
+      return { config, configured, bucket };
+    }
+    const loadPromise = (async (): Promise<LoadedBucket> => {
+      const files = await this.deps.readBucketFiles(hash);
+      if (files.manifestRaw && files.chunksBytes && files.centroidsBytes) {
+        const manifest = parseSemanticManifest(files.manifestRaw);
+        const chunks = decodeVectorStore(files.chunksBytes);
+        const centroids = decodeVectorStore(files.centroidsBytes);
+        if (
+          manifest &&
+          chunks &&
+          centroids &&
+          manifest.identity === identity &&
+          chunks.count === manifest.chunks.length &&
+          centroids.count === manifest.items.length
+        ) {
+          this.bucket = { identity, hash, manifest, chunks, centroids };
+          return this.bucket;
+        }
+      }
+      this.bucket = this.emptyBucket(identity, hash);
+      return this.bucket;
+    })();
+    this.loadingBucket = { hash, promise: loadPromise };
+    try {
+      const bucket = await loadPromise;
+      return { config, configured, bucket };
+    } finally {
+      if (this.loadingBucket?.promise === loadPromise) {
+        this.loadingBucket = undefined;
       }
     }
-    this.bucket = this.emptyBucket(identity, hash);
-    return { config, configured, bucket: this.bucket };
+  }
+
+  /** Return `${libraryID}/${itemKey}` keys currently indexed in the active bucket. */
+  async getIndexedItemKeys(libraryID?: number): Promise<Set<string>> {
+    const { bucket } = await this.ensureBucket();
+    const out = new Set<string>();
+    for (const item of bucket.manifest.items) {
+      if (libraryID !== undefined && item.libraryID !== libraryID) continue;
+      out.add(`${item.libraryID}/${item.itemKey}`);
+    }
+    return out;
   }
 
   private async persistBucket(bucket: LoadedBucket): Promise<void> {
@@ -398,7 +485,7 @@ export class SemanticStore {
 
     for (const pdf of pdfs) {
       const prepared = await this.deps.readBodyForContext(pdf);
-      if (prepared && prepared.markdown.trim()) {
+      if (prepared && prepared.fresh !== false && prepared.markdown.trim()) {
         source = "glossa-markdown";
         bodyTag =
           (await this.deps.getBodyCacheTag(pdf).catch(() => "")) ||
@@ -425,7 +512,7 @@ export class SemanticStore {
       const cached = await this.deps.readZoteroFulltextCache(pdf);
       if (cached.trim()) {
         source = "zotero-fulltext";
-        bodyTag = `ft:${cached.length}`;
+        bodyTag = `ft:${cached.length}:${fnv1aHex(cached)}`;
         for (const piece of splitText(cached, CHUNK_SIZE)) {
           if (chunks.length >= MAX_BODY_CHUNKS_PER_ITEM + 1) break;
           chunks.push({ text: piece });
@@ -449,45 +536,130 @@ export class SemanticStore {
     totalIndexedItems: number;
     errors: Array<{ itemKey: string; error: string }>;
   }> {
-    if (this.indexing) {
+    // Acquire the write lock synchronously BEFORE the very first `await` so
+    // two concurrent cold invocations cannot race through `ensureBucket()`.
+    if (this.indexing || this.clearing) {
       throw new McpToolError(
         "UNAVAILABLE",
-        "A semantic indexing task is already running.",
+        this.clearing
+          ? "Cannot start semantic indexing while the index is being cleared."
+          : "A semantic indexing task is already running.",
         "Wait for the current task to complete or cancel it first.",
       );
     }
-    const { config, configured, bucket } = await this.ensureBucket();
-    if (!configured) {
-      throw new McpToolError(
-        "UNAVAILABLE",
-        "Glossa embedding model is not configured or enabled.",
-        "Configure the Embedding tab (model, URL, and API key) in Zotero → Settings → Glossa.",
-      );
-    }
-
-    const eligible = options.items.filter(
-      (it) =>
-        it &&
-        !(it as any).deleted &&
-        (it.isRegularItem?.() || (it.isPDFAttachment?.() && !it.parentKey)),
-    );
-
     this.indexing = true;
     this.cancelFlag = false;
-    this.progress = {
-      running: true,
-      processed: 0,
-      total: eligible.length,
-      indexed: 0,
-      skipped: 0,
-      failed: 0,
-    };
-    this.emit();
 
     const errors: Array<{ itemKey: string; error: string }> = [];
-    let dirtySinceSave = 0;
 
     try {
+      const { config, configured, bucket } = await this.ensureBucket();
+      if (!configured) {
+        throw new McpToolError(
+          "UNAVAILABLE",
+          "Glossa embedding model is not configured or enabled.",
+          "Configure the Embedding tab (model, URL, and API key) in Zotero → Settings → Glossa.",
+        );
+      }
+
+      const eligible = options.items.filter(
+        (it) =>
+          it &&
+          !(it as any).deleted &&
+          (it.isRegularItem?.() || (it.isPDFAttachment?.() && !it.parentKey)),
+      );
+
+      this.progress = {
+        running: true,
+        processed: 0,
+        total: eligible.length,
+        indexed: 0,
+        skipped: 0,
+        failed: 0,
+      };
+      this.emit();
+
+      type StagedItem = {
+        key: string;
+        itemKey: string;
+        libraryID: number;
+        title: string;
+        year?: number;
+        source: SemanticSourceKind;
+        fingerprint: string;
+        indexedAt: string;
+        dim: number;
+        chunks: SemanticChunkMeta[];
+        vectors: ArrayLike<number>[];
+        centroid: ArrayLike<number>;
+        replacesExisting: boolean;
+      };
+
+      const existingByKey = new Map<string, SemanticItemMeta>();
+      for (const m of bucket.manifest.items) {
+        existingByKey.set(`${m.libraryID}/${m.itemKey}`, m);
+      }
+      const stagedBatch: StagedItem[] = [];
+      let stagedDim = bucket.manifest.dim;
+
+      const flushStagedBatch = async () => {
+        if (stagedBatch.length === 0) return;
+        const replaceKeys = new Set<string>();
+        for (const s of stagedBatch) {
+          if (s.replacesExisting) replaceKeys.add(s.key);
+        }
+        if (replaceKeys.size > 0) {
+          const compacted = compactIndexWithoutItems(
+            bucket.manifest,
+            bucket.chunks,
+            bucket.centroids,
+            replaceKeys,
+          );
+          bucket.manifest = compacted.manifest;
+          bucket.chunks = compacted.chunkStore;
+          bucket.centroids = compacted.centroidStore;
+        }
+        const batchDim = stagedBatch[0].dim;
+        if (bucket.manifest.dim === 0) {
+          bucket.manifest.dim = batchDim;
+          bucket.chunks = createEmptyVectorStore(batchDim);
+          bucket.centroids = createEmptyVectorStore(batchDim);
+        }
+        const baseChunkOffset = bucket.manifest.chunks.length;
+        const baseCentroidOffset = bucket.manifest.items.length;
+        const allChunkVectors: ArrayLike<number>[] = [];
+        const allCentroids: ArrayLike<number>[] = [];
+        for (const s of stagedBatch) {
+          const chunkOffset = baseChunkOffset + allChunkVectors.length;
+          const centroidIndex = baseCentroidOffset + allCentroids.length;
+          allChunkVectors.push(...s.vectors);
+          allCentroids.push(s.centroid);
+          const itemMeta: SemanticItemMeta = {
+            itemKey: s.itemKey,
+            libraryID: s.libraryID,
+            title: s.title,
+            ...(s.year !== undefined ? { year: s.year } : {}),
+            source: s.source,
+            fingerprint: s.fingerprint,
+            indexedAt: s.indexedAt,
+            chunkOffset,
+            chunkCount: s.chunks.length,
+            centroidIndex,
+          };
+          bucket.manifest.items.push(itemMeta);
+          bucket.manifest.chunks.push(...s.chunks);
+          bucket.manifest.updatedAt = s.indexedAt;
+          existingByKey.set(s.key, itemMeta);
+        }
+        bucket.chunks = appendQuantizedVectors(bucket.chunks, allChunkVectors);
+        bucket.centroids = appendQuantizedVectors(
+          bucket.centroids,
+          allCentroids,
+        );
+        stagedBatch.length = 0;
+        await this.persistBucket(bucket);
+      };
+
       for (const item of eligible) {
         if (this.cancelFlag) break;
         const title = safeField(item, "title") || item.key;
@@ -496,9 +668,8 @@ export class SemanticStore {
 
         try {
           const built = await this.buildChunksForItem(item);
-          const existing = bucket.manifest.items.find(
-            (m) => m.itemKey === item.key && m.libraryID === item.libraryID,
-          );
+          const itemCompositeKey = `${item.libraryID}/${item.key}`;
+          const existing = existingByKey.get(itemCompositeKey);
           if (
             !options.force &&
             existing &&
@@ -524,40 +695,14 @@ export class SemanticStore {
             throw new Error("Embedding service returned empty vectors.");
           }
           const dim = vectors[0].length;
-          if (bucket.manifest.dim > 0 && bucket.manifest.dim !== dim) {
+          if (stagedDim > 0 && stagedDim !== dim) {
             throw new Error(
-              `Embedding dimension mismatch (index=${bucket.manifest.dim}, received=${dim}). Clear and rebuild the index.`,
+              `Embedding dimension mismatch (index=${stagedDim}, received=${dim}). Clear and rebuild the index.`,
             );
           }
+          stagedDim = dim;
 
-          // Remove prior entry if updating this paper.
-          if (existing) {
-            const compacted = compactIndexWithoutItems(
-              bucket.manifest,
-              bucket.chunks,
-              bucket.centroids,
-              new Set([`${item.libraryID}/${item.key}`]),
-            );
-            bucket.manifest = compacted.manifest;
-            bucket.chunks = compacted.chunkStore;
-            bucket.centroids = compacted.centroidStore;
-          }
-
-          if (bucket.manifest.dim === 0) {
-            bucket.manifest.dim = dim;
-            bucket.chunks = createEmptyVectorStore(dim);
-            bucket.centroids = createEmptyVectorStore(dim);
-          }
-
-          const chunkOffset = bucket.manifest.chunks.length;
-          const centroidIndex = bucket.manifest.items.length;
           const centroid = computeCentroid(vectors, dim);
-
-          bucket.chunks = appendQuantizedVectors(bucket.chunks, vectors);
-          bucket.centroids = appendQuantizedVectors(bucket.centroids, [
-            centroid,
-          ]);
-
           const newChunks: SemanticChunkMeta[] = built.chunks.map((c, idx) => ({
             itemKey: item.key,
             libraryID: item.libraryID,
@@ -565,30 +710,33 @@ export class SemanticStore {
             ...(c.page ? { page: c.page } : {}),
             excerpt: c.text.slice(0, EXCERPT_LIMIT),
           }));
-          bucket.manifest.chunks.push(...newChunks);
 
-          const itemMeta: SemanticItemMeta = {
+          // Deduplicate if the same item appeared twice in one call's input list.
+          const dupIdx = stagedBatch.findIndex(
+            (entry) => entry.key === itemCompositeKey,
+          );
+          if (dupIdx >= 0) stagedBatch.splice(dupIdx, 1);
+
+          const indexedAt = new Date().toISOString();
+          stagedBatch.push({
+            key: itemCompositeKey,
             itemKey: item.key,
             libraryID: item.libraryID,
             title,
-            ...(extractYear(safeField(item, "date")) !== undefined
-              ? { year: extractYear(safeField(item, "date")) }
-              : {}),
+            year: extractYear(safeField(item, "date")),
             source: built.source,
             fingerprint: built.fingerprint,
-            indexedAt: new Date().toISOString(),
-            chunkOffset,
-            chunkCount: newChunks.length,
-            centroidIndex,
-          };
-          bucket.manifest.items.push(itemMeta);
-          bucket.manifest.updatedAt = itemMeta.indexedAt;
+            indexedAt,
+            dim,
+            chunks: newChunks,
+            vectors,
+            centroid,
+            replacesExisting: Boolean(existing),
+          });
 
           this.progress.indexed++;
-          dirtySinceSave++;
-          if (dirtySinceSave >= SAVE_BATCH_INTERVAL) {
-            await this.persistBucket(bucket);
-            dirtySinceSave = 0;
+          if (stagedBatch.length >= SAVE_BATCH_INTERVAL) {
+            await flushStagedBatch();
           }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
@@ -601,8 +749,8 @@ export class SemanticStore {
         this.emit();
       }
 
-      if (dirtySinceSave > 0) {
-        await this.persistBucket(bucket);
+      if (stagedBatch.length > 0) {
+        await flushStagedBatch();
       }
 
       return {
@@ -714,16 +862,23 @@ export class SemanticStore {
   }
 
   async clear(): Promise<void> {
-    if (this.indexing) {
+    if (this.indexing || this.clearing) {
       throw new McpToolError(
         "UNAVAILABLE",
-        "Cannot clear semantic index while indexing is running.",
+        this.clearing
+          ? "Semantic index clear is already running."
+          : "Cannot clear semantic index while indexing is running.",
       );
     }
-    const { identity, hash } = this.resolveEmbeddingConfig();
-    await this.deps.removeBucketFiles(hash);
-    this.bucket = this.emptyBucket(identity, hash);
-    this.emit();
+    this.clearing = true;
+    try {
+      const { identity, hash } = this.resolveEmbeddingConfig();
+      await this.deps.removeBucketFiles(hash);
+      this.bucket = this.emptyBucket(identity, hash);
+      this.emit();
+    } finally {
+      this.clearing = false;
+    }
   }
 }
 

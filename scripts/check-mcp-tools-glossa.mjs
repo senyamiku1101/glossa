@@ -36,6 +36,7 @@ async function loadCjs(path, imports = {}, globals = {}) {
 }
 
 const mcpProtocol = await loadCjs("src/utils/mcpProtocol.ts");
+const bodySearchUtil = await loadCjs("src/utils/bodySearch.ts");
 const historyMod = await loadCjs("src/utils/history.ts");
 const glossaryUtil = await loadCjs("src/utils/glossary.ts");
 const boardUtil = await loadCjs("src/utils/board.ts");
@@ -167,6 +168,7 @@ const helpers = await loadCjs(
 const toolsGlossaMod = await loadCjs(
   "src/modules/mcp/toolsGlossa.ts",
   {
+    "../../utils/bodySearch": bodySearchUtil,
     "../../utils/history": historyMod,
     "../../utils/mcpProtocol": mcpProtocol,
     "../../utils/paths": {
@@ -174,6 +176,7 @@ const toolsGlossaMod = await loadCjs(
       io: () => ({ exists: async () => false }),
       paths: () => ({ filename: (p) => p }),
     },
+    "../pdf": { getPDFPlainText: async () => "" },
     "../board": { board: {} },
     "../conversations": { conversations: {} },
     "../glossary": { glossary: {} },
@@ -505,6 +508,7 @@ async function callTool(name, args = {}) {
 // 2. Permission gating check
 assert.deepEqual(await listTools(), [
   "body_get",
+  "body_search",
   "body_blocks",
   "body_tasks",
   "sessions_query",
@@ -525,7 +529,7 @@ perms = {
   writeEnabled: true,
   glossa: true,
 };
-assert.equal((await listTools()).length, 9);
+assert.equal((await listTools()).length, 10);
 
 // 3. body_get (outline-only & page slicing & missing)
 {
@@ -710,6 +714,113 @@ assert.equal((await listTools()).length, 9);
 
   await callTool("board_write", { action: "remove", ids: [cardId] });
   assert.equal((await callTool("board_list")).payload.data.entries.length, 0);
+}
+
+// 9. body_search (page + heading anchors) & body_get(tail=true)
+{
+  const searched = await callTool("body_search", {
+    itemKey: "ITEM0001",
+    query: "drooped intakes",
+  });
+  assert.equal(searched.isError, false);
+  assert.equal(searched.payload.data.source, "glossa-markdown");
+  assert.equal(searched.payload.data.totalMatches, 1);
+  assert.equal(searched.payload.data.hits[0].page, 1);
+  assert.equal(searched.payload.data.hits[0].heading, "1 Introduction");
+
+  const tail = await callTool("body_get", {
+    itemKey: "ITEM0001",
+    tail: true,
+  });
+  assert.equal(tail.isError, false);
+  assert.ok(tail.payload.data.markdown.includes("## 3 Results"));
+}
+
+// 10. C01 + D02 regressions: body_blocks oversizedBytes short-circuit & body_search stale fallback
+{
+  const staleTools = toolsGlossaMod.createGlossaTools({
+    findPreparedBody: async () => undefined,
+    readBodyForContext: async () => ({
+      markdown: "Stale markdown containing obsolete term",
+      meta: { parser: "paddle", status: "done", quality: "good", pageCount: 1 },
+      origin: "hosted-md",
+      fresh: false,
+      userModified: false,
+    }),
+    readPreparedLayout: async () => ({
+      markdown: "Body",
+      meta: { parser: "paddle", status: "done", quality: "good", pageCount: 1 },
+      fresh: true,
+      userModified: false,
+      blocks: [
+        {
+          type: "image",
+          pageIndex: 0,
+          assetPath: "huge_figure.png",
+        },
+      ],
+    }),
+    readPreparedAsset: async (_layout, _assetPath, maxBytes) => ({
+      bytes: new Uint8Array(0),
+      mime: "image/png",
+      oversizedBytes: (maxBytes || 1024) + 500_000,
+    }),
+    readZoteroFulltextCache: async () =>
+      "Fresh Zotero PDF text with updated term",
+    getPDFPlainText: async () => "",
+    getQueueStates: () => [],
+    isQueueBusy: () => false,
+    enqueueItems: async () => ({}),
+    cancelTask: () => false,
+    retryItem: async () => false,
+    deleteBodyForPDF: async () => false,
+    readMarkdownSettings: () => ({}),
+    ensureConversationLoaded: async () => ({ sessions: [] }),
+    glossaryList: async () => [],
+    glossarySnapshot: async () => ({ match: () => [] }),
+    glossaryUpsert: async () => ({ saved: 0 }),
+    glossaryRemove: async () => ({ removed: [] }),
+    boardList: async () => [],
+    boardAdd: async () => "added",
+    boardRemove: async () => {},
+  });
+  const staleRouter = mcpProtocol.createMcpRouter({
+    serverVersion: "0.3.1",
+    getPermissions: () => ({ ...mcpProtocol.DEFAULT_MCP_PERMISSIONS }),
+  });
+  staleRouter.registerTools(staleTools);
+  const sCall = async (name, args) => {
+    const res = await staleRouter.handlePost(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    );
+    return JSON.parse(JSON.parse(res.body).result.content[0].text);
+  };
+  // D02: stale markdown (fresh: false) falls back to Zotero fulltext
+  const staleRes = await sCall("body_search", {
+    itemKey: "ITEM0001",
+    query: "updated term",
+  });
+  assert.equal(staleRes.data.source, "zotero-pdf");
+  assert.equal(staleRes.data.totalMatches, 1);
+
+  // C01: oversizedBytes skips image cleanly without reading file bytes
+  const bigImgRes = await sCall("body_blocks", {
+    itemKey: "ITEM0001",
+    includeImages: true,
+    maxImageBytes: 2048,
+  });
+  assert.equal(bigImgRes.data.attachedImageCount, 0);
+  assert.equal(bigImgRes.data.skippedImageCount, 1);
+  assert.ok(
+    bigImgRes.data.blocks[0].imageSkippedReason.includes(
+      "exceeds maxImageBytes",
+    ),
+  );
 }
 
 console.log(

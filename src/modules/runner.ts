@@ -1,12 +1,37 @@
+import type {
+  AgentApprovalBatch,
+  AgentApprovalDecision,
+} from "../utils/agentApproval";
+import {
+  isMultimodalUnsupportedError,
+  type AgentStepSummary,
+} from "../utils/agentLoop";
+import {
+  estimateMessagesTokens,
+  estimateTokens,
+  type LiveContextDetail,
+  type TurnContextSnapshot,
+} from "../utils/contextMetrics";
 import { getString } from "../utils/locale";
 import { DEFAULT_SYSTEM_PROMPT, type ResolvedConfig } from "../utils/config";
-import { buildHistory, type TranslationInfo } from "../utils/history";
+import {
+  buildHistory,
+  formatTurnContextReplayHeader,
+  type TranslationInfo,
+  type Turn,
+} from "../utils/history";
 import { splitTranslationSource } from "../utils/translation";
+import type { TurnContextAnchor } from "../utils/workspaceScope";
+import { runAgentTurn } from "./agent/runner";
 import type { RenderedPrompt, Target } from "./context";
 import { conversations } from "./conversations";
 import { glossary, type GlossarySnapshot } from "./glossary";
 import { streamChat, type Delta, type StreamResult } from "./llm";
-import { readActiveConfig } from "./settings";
+import {
+  readActiveConfig,
+  readAgentMaxSteps,
+  resolveAgentConfig,
+} from "./settings";
 import {
   reviewBlock,
   reviewPrompt,
@@ -16,17 +41,28 @@ import {
 
 export type AskRequest = {
   target: Target;
+  /**
+   * Optional separate research-context target (resolved from pinned scope +
+   * live active Zotero view) when storing turns inside a unified global session.
+   */
+  contextTarget?: Target;
   sessionId?: string;
   /** What the transcript shows for the question. */
   display: string;
+  /** Run inside Glossa's multi-step read-only Agent loop with tool calling. */
+  agent?: boolean;
   build: (target: Target, config: ResolvedConfig) => Promise<RenderedPrompt>;
 };
 
 type Run = {
+  id: number;
   key: string;
   sessionId?: string;
   stopped: boolean;
   cancel?: () => void;
+  stopListeners: Set<() => void>;
+  approvalBatchId?: string;
+  resolveApproval?: (decision: AgentApprovalDecision) => void;
 };
 
 type DraftPiece = { source: string; text: string };
@@ -45,6 +81,7 @@ type ReviewOutcome =
  */
 class Runner {
   private run?: Run;
+  private nextRunId = 1;
 
   get busy() {
     return Boolean(this.run);
@@ -54,12 +91,20 @@ class Runner {
   async ask(request: AskRequest): Promise<boolean> {
     if (this.run) return false;
     const { target, display } = request;
+    const effectiveTarget = request.contextTarget ?? target;
     const key = target.key;
     // One snapshot per question: switching profiles mid-stream changes
-    // nothing about this answer. Translation profiles are never applied
-    // over this active chat config.
-    const config = readActiveConfig();
-    const run: Run = { key, stopped: false };
+    // nothing about this answer. Agent mode optionally uses its dedicated
+    // profile (`agent.profile`) when configured.
+    const config = request.agent
+      ? resolveAgentConfig().config
+      : readActiveConfig();
+    const run: Run = {
+      id: this.nextRunId++,
+      key,
+      stopped: false,
+      stopListeners: new Set(),
+    };
     this.run = run;
     conversations.setBusy(key);
 
@@ -73,8 +118,13 @@ class Runner {
       if (!session || run.stopped) return false;
       run.sessionId = session.id;
       conversations.setBusy(key, session.id);
-      conversations.startPending(key, session.id, display);
-      const rendered = await request.build(target, config);
+      conversations.startPending(
+        key,
+        session.id,
+        display,
+        effectiveTarget.turnContext,
+      );
+      const rendered = await request.build(effectiveTarget, config);
       if (run.stopped) {
         conversations.failPending(key, run.sessionId, getString("stopped"));
         return false;
@@ -88,6 +138,22 @@ class Runner {
           rendered,
         );
       }
+      const previousTurnContext = [...session.turns]
+        .reverse()
+        .find((t) => t.role === "user" && t.turnContext)?.turnContext;
+      if (request.agent) {
+        return await this.agent(
+          run,
+          key,
+          session.id,
+          display,
+          effectiveTarget,
+          rendered,
+          config,
+          session.turns,
+          previousTurnContext,
+        );
+      }
       return await this.quick(
         run,
         key,
@@ -96,6 +162,8 @@ class Runner {
         rendered,
         config,
         session.turns,
+        effectiveTarget.turnContext,
+        previousTurnContext,
       );
     } catch (error: any) {
       conversations.failPending(
@@ -105,8 +173,11 @@ class Runner {
       );
       return false;
     } finally {
-      this.run = undefined;
-      conversations.setBusy(undefined);
+      if (this.run === run) {
+        this.run = undefined;
+        conversations.setBusy(undefined);
+      }
+      run.stopListeners.clear();
     }
   }
 
@@ -122,7 +193,13 @@ class Runner {
     if (this.run) return false;
     const { target, sessionId, turnIndex } = request;
     const key = target.key;
-    const run: Run = { key, sessionId, stopped: false };
+    const run: Run = {
+      id: this.nextRunId++,
+      key,
+      sessionId,
+      stopped: false,
+      stopListeners: new Set(),
+    };
     this.run = run;
     conversations.setBusy(key, sessionId);
     try {
@@ -217,15 +294,49 @@ class Runner {
       );
       return false;
     } finally {
-      this.run = undefined;
-      conversations.setBusy(undefined);
+      if (this.run === run) {
+        this.run = undefined;
+        conversations.setBusy(undefined);
+      }
+      run.stopListeners.clear();
     }
   }
 
   stop() {
     if (!this.run) return;
-    this.run.stopped = true;
-    this.run.cancel?.();
+    const run = this.run;
+    run.stopped = true;
+    const resolveApproval = run.resolveApproval;
+    run.resolveApproval = undefined;
+    run.approvalBatchId = undefined;
+    resolveApproval?.({ cancelled: true });
+    for (const listener of [...run.stopListeners]) {
+      try {
+        listener();
+      } catch {
+        // Ignore stop listener errors.
+      }
+    }
+    run.stopListeners.clear();
+    run.cancel?.();
+  }
+
+  /** Approve the selected write tool call IDs for the paused Agent batch. */
+  submitApproval(approvedIds: string[], batchId?: string) {
+    const run = this.run;
+    const resolve = run?.resolveApproval;
+    if (!run || !resolve) return;
+    if (batchId && run.approvalBatchId && run.approvalBatchId !== batchId) {
+      return;
+    }
+    run.resolveApproval = undefined;
+    run.approvalBatchId = undefined;
+    resolve({ cancelled: false, approvedIds });
+  }
+
+  /** Reject all write tool calls in the paused Agent batch (the turn continues). */
+  rejectApproval(batchId?: string) {
+    this.submitApproval([], batchId);
   }
 
   /** The existing one-request path. Metadata is local and adds no request. */
@@ -236,7 +347,9 @@ class Runner {
     display: string,
     rendered: RenderedPrompt,
     config: ResolvedConfig,
-    turns: { role: "user" | "assistant"; content: string }[],
+    turns: Turn[],
+    turnContext?: TurnContextAnchor,
+    previousTurnContext?: TurnContextAnchor,
   ): Promise<boolean> {
     const limit = config.chatNumber.enabled ? config.chatNumber.value : null;
     const system = systemFor(config);
@@ -245,13 +358,37 @@ class Runner {
     const onCancelReady = bindCancel(run);
     const halted = () => run.stopped;
     const gloss = usesGlossary(rendered) ? await safeSnapshot() : undefined;
-    const asked =
+    const baseAsked =
       gloss && !rendered.translation
         ? withGlossary(
             rendered.prompt,
             gloss.match(rendered.translationRequest?.source || ""),
           )
         : rendered.prompt;
+    // In cross-paper chat mode (non-translation), prefix current turn anchor
+    // when available so switching papers stays grounded even without Agent mode.
+    let asked = baseAsked;
+    if (turnContext && !rendered.translation && !rendered.translationRequest) {
+      const header =
+        typeof formatTurnContextReplayHeader === "function"
+          ? formatTurnContextReplayHeader(
+              turnContext,
+              turns.filter((t) => t.role === "user").length + 1,
+            )
+          : "";
+      const prevActive = previousTurnContext?.activeItem;
+      const curActive = turnContext.activeItem;
+      const switched =
+        prevActive &&
+        curActive &&
+        (prevActive.libraryID !== curActive.libraryID ||
+          prevActive.itemKey !== curActive.itemKey)
+          ? `[Note: user switched active paper from "${prevActive.title}" (${prevActive.libraryID}/${prevActive.itemKey}) to "${curActive.title}" (${curActive.libraryID}/${curActive.itemKey}); earlier answers were about the previous paper.]\n`
+          : "";
+      if (header) {
+        asked = `${switched}${header}\n${baseAsked}`;
+      }
+    }
     if (halted()) {
       conversations.failPending(key, sessionId, getString("stopped"));
       return false;
@@ -274,6 +411,42 @@ class Runner {
         history[history.length - 1] = { ...last, images: rendered.images };
       }
     }
+    const systemTokens = estimateTokens(system);
+    const priorHistory = history.slice(0, -1);
+    const currentUserMsg = history[history.length - 1];
+    const historyTokens = estimateMessagesTokens(priorHistory);
+    const userTokens = currentUserMsg
+      ? estimateMessagesTokens([currentUserMsg])
+      : 0;
+    const userImages = rendered.images?.length || 0;
+    const baseSnapshot: TurnContextSnapshot = {
+      mode: rendered.translationRequest ? "translation" : "chat",
+      model: config.model,
+      protocol: config.protocol,
+      systemTokens,
+      toolsTokens: 0,
+      toolCount: 0,
+      historyTokens,
+      historyTurnsIncluded: priorHistory.length,
+      historyTurnsTotal: turns.length,
+      userTokens,
+      userImages,
+      toolLoopTokens: 0,
+      assistantTokens: 0,
+      reasoningTokens: 0,
+      peakInputTokens: systemTokens + historyTokens + userTokens,
+    };
+    const baseDetail: LiveContextDetail = {
+      systemPromptPreview: system.slice(0, 8000),
+      toolBreakdown: [],
+      rounds: [],
+    };
+    conversations.updatePendingContext(
+      key,
+      sessionId,
+      baseSnapshot,
+      baseDetail,
+    );
     let result: StreamResult;
     if (verified) {
       result = verified;
@@ -285,11 +458,13 @@ class Runner {
           onDelta,
           onCancelReady,
         );
-      } catch (error) {
+      } catch (error: any) {
+        const msg = error?.message || String(error);
         if (
           !rendered.images?.length ||
           !rendered.imageFallbackPrompt ||
-          halted()
+          halted() ||
+          !isMultimodalUnsupportedError(msg)
         ) {
           throw error;
         }
@@ -339,11 +514,25 @@ class Runner {
             ...(config.model ? { translator: config.model } : {}),
           }
         : undefined;
+    const finalSnapshot: TurnContextSnapshot = {
+      ...baseSnapshot,
+      assistantTokens: estimateTokens(result.text),
+      reasoningTokens: estimateTokens(result.reasoning),
+      peakInputTokens: Math.max(
+        baseSnapshot.peakInputTokens,
+        result.usage?.inputTokens ?? 0,
+      ),
+      ...(result.usage
+        ? { lastUsage: result.usage, totalUsage: result.usage }
+        : {}),
+    };
     this.commit(key, sessionId, display, rendered, {
       content: result.text,
       note,
       reasoning: result.reasoning,
       translation,
+      contextSnapshot: finalSnapshot,
+      ...(turnContext ? { turnContext } : {}),
       tracePrompt:
         verified && verified.prompts.length
           ? verified.prompts.join("\n\n")
@@ -511,6 +700,124 @@ class Runner {
     return true;
   }
 
+  /** Built-in Agent path: multi-step tool calling with inline write approval. */
+  private async agent(
+    run: Run,
+    key: string,
+    sessionId: string,
+    display: string,
+    target: Target,
+    rendered: RenderedPrompt,
+    config: ResolvedConfig,
+    turns: Turn[],
+    previousTurnContext?: TurnContextAnchor,
+  ): Promise<boolean> {
+    const halted = () => run.stopped;
+    const isActiveRun = () => this.run === run && !run.stopped;
+    const onStop = (listener: () => void) => {
+      if (run.stopped) {
+        listener();
+        return () => {};
+      }
+      run.stopListeners.add(listener);
+      return () => {
+        run.stopListeners.delete(listener);
+      };
+    };
+    const outcome = await runAgentTurn({
+      config,
+      target,
+      turns,
+      userPrompt: rendered.prompt,
+      userImages: rendered.images,
+      previousTurnContext,
+      maxSteps: readAgentMaxSteps(),
+      onDelta: (delta) => {
+        if (!isActiveRun()) return;
+        conversations.updatePending(
+          key,
+          sessionId,
+          delta.text,
+          delta.reasoning,
+        );
+      },
+      onResetText: () => {
+        if (!isActiveRun()) return;
+        conversations.resetPendingText(key, sessionId);
+      },
+      onStepsChange: (steps) => {
+        if (!isActiveRun()) return;
+        conversations.updatePendingSteps(key, sessionId, steps);
+      },
+      onContextChange: (snapshot, detail) => {
+        if (!isActiveRun()) return;
+        conversations.updatePendingContext(key, sessionId, snapshot, detail);
+      },
+      requestApproval: (batch: AgentApprovalBatch) => {
+        if (run.stopped) return Promise.resolve({ cancelled: true });
+        run.approvalBatchId = batch.batchId;
+        conversations.setPendingApproval(key, sessionId, batch);
+        return new Promise<AgentApprovalDecision>((resolve) => {
+          run.resolveApproval = (decision) => {
+            run.approvalBatchId = undefined;
+            conversations.setPendingApproval(key, sessionId, undefined);
+            resolve(decision);
+          };
+          if (run.stopped && run.resolveApproval) {
+            const fn = run.resolveApproval;
+            run.resolveApproval = undefined;
+            run.approvalBatchId = undefined;
+            fn({ cancelled: true });
+          }
+        });
+      },
+      onCancelReady: bindCancel(run),
+      onStop,
+      isStopped: halted,
+    });
+    const turnContext = outcome.resolvedTurnContext ?? target.turnContext;
+    if (!outcome.text) {
+      const hasExecutedWrite = outcome.steps.some(
+        (s) => s.write && s.approval === "approved" && s.status === "done",
+      );
+      if (hasExecutedWrite) {
+        this.commit(key, sessionId, display, rendered, {
+          content: getString(
+            outcome.aborted || halted() ? "stopped" : "empty-reply",
+          ),
+          reasoning: outcome.reasoning,
+          agentSteps: outcome.steps,
+          contextSnapshot: outcome.contextSnapshot,
+          turnContext,
+          tracePrompt: outcome.sentUserPrompt,
+        });
+        return true;
+      }
+      conversations.failPending(
+        key,
+        sessionId,
+        getString(outcome.aborted || halted() ? "stopped" : "empty-reply"),
+      );
+      return false;
+    }
+    const note =
+      outcome.aborted || halted()
+        ? getString("stopped")
+        : outcome.incomplete
+          ? getString("incomplete", { args: { reason: outcome.incomplete } })
+          : "";
+    this.commit(key, sessionId, display, rendered, {
+      content: outcome.text,
+      note,
+      reasoning: outcome.reasoning,
+      agentSteps: outcome.steps,
+      contextSnapshot: outcome.contextSnapshot,
+      turnContext,
+      tracePrompt: outcome.sentUserPrompt,
+    });
+    return true;
+  }
+
   private commit(
     key: string,
     sessionId: string,
@@ -521,7 +828,10 @@ class Runner {
       note?: string;
       reasoning?: string;
       translation?: TranslationInfo;
-      /** The user prompt actually sent, when glossary text was added. */
+      agentSteps?: AgentStepSummary[];
+      contextSnapshot?: TurnContextSnapshot;
+      turnContext?: TurnContextAnchor;
+      /** The user prompt actually sent, when glossary or turn context was added. */
       tracePrompt?: string;
     },
   ) {
@@ -533,6 +843,7 @@ class Runner {
         role: "user",
         content: rendered.compact,
         ...(display === rendered.compact ? {} : { display }),
+        ...(answer.turnContext ? { turnContext: answer.turnContext } : {}),
         ...(prompt === display
           ? {}
           : {
@@ -550,6 +861,10 @@ class Runner {
           : {}),
         ...(answer.reasoning ? { reasoning: answer.reasoning } : {}),
         ...(answer.translation ? { translation: answer.translation } : {}),
+        ...(answer.agentSteps?.length ? { agentSteps: answer.agentSteps } : {}),
+        ...(answer.contextSnapshot
+          ? { contextSnapshot: answer.contextSnapshot }
+          : {}),
       },
     );
   }
@@ -662,6 +977,8 @@ async function streamVerifiedTranslation(
       return {
         text: "",
         reasoning: "",
+        toolCalls: [],
+        thinkingBlocks: [],
         aborted: true,
         incomplete: "",
         pieces: [],
@@ -673,6 +990,8 @@ async function streamVerifiedTranslation(
       return {
         text: "",
         reasoning: "",
+        toolCalls: [],
+        thinkingBlocks: [],
         aborted: true,
         incomplete: "",
         pieces: [],
@@ -736,7 +1055,16 @@ async function streamVerifiedTranslation(
       prompts.push(...part.prompts);
       if (part.aborted) return { ...part, text, reasoning, pieces, prompts };
     }
-    return { text, reasoning, aborted: false, incomplete: "", pieces, prompts };
+    return {
+      text,
+      reasoning,
+      toolCalls: [],
+      thinkingBlocks: [],
+      aborted: false,
+      incomplete: "",
+      pieces,
+      prompts,
+    };
   };
 
   let text = "";
@@ -751,7 +1079,16 @@ async function streamVerifiedTranslation(
     prompts = prompts.concat(part.prompts);
     if (part.aborted) return { ...part, text, reasoning, pieces, prompts };
   }
-  return { text, reasoning, aborted: false, incomplete: "", pieces, prompts };
+  return {
+    text,
+    reasoning,
+    toolCalls: [],
+    thinkingBlocks: [],
+    aborted: false,
+    incomplete: "",
+    pieces,
+    prompts,
+  };
 }
 
 /** One review of each drafted piece. A missing end marker is retried once

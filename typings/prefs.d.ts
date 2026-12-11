@@ -27,6 +27,13 @@ declare namespace _ZoteroTypes {
       "chatNumber": number;
       "chatNumber.enabled": boolean;
       "chat.contextMode": string;
+      "chat.agentMode": boolean;
+      "agent.profile": string;
+      "agent.maxSteps": number;
+      "agent.write.enabled": boolean;
+      "agent.write.allowDestructive": boolean;
+      "workspace.width": number;
+      "workspace.open": boolean;
       "reader.popup": boolean;
       "reader.visualOverlay": boolean;
       "tags": string;

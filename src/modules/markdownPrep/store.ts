@@ -771,12 +771,14 @@ export async function deleteBodyForPDF(
   pdf: Zotero.Item,
   key?: string,
 ): Promise<boolean> {
-  const attachment = await findHostedAttachment(pdf, key);
-  if (!attachment || !isLibraryWritable(pdf.libraryID)) return false;
-  const meta = await readMetaHead(attachment);
-  if (!meta || meta.sourceKey !== pdf.key) return false;
-  await attachment.eraseTx();
-  return true;
+  return serializePdfTask(pdf, async () => {
+    const attachment = await findHostedAttachment(pdf, key);
+    if (!attachment || !isLibraryWritable(pdf.libraryID)) return false;
+    const meta = await readMetaHead(attachment);
+    if (!meta || meta.sourceKey !== pdf.key) return false;
+    await attachment.eraseTx();
+    return true;
+  });
 }
 export type HostedWriteResult =
   | {
@@ -959,7 +961,10 @@ export async function readPreparedLayout(
 export async function readPreparedAsset(
   layout: Pick<PreparedLayout, "hostedRoot" | "cacheDir">,
   assetPath: string,
-): Promise<{ bytes: Uint8Array; mime: string } | undefined> {
+  maxBytes?: number,
+): Promise<
+  { bytes: Uint8Array; mime: string; oversizedBytes?: number } | undefined
+> {
   if (!isSafeRelativePath(assetPath)) return undefined;
   const normalized = assetPath.replace(/\\/g, "/");
   const segments = normalized.split("/").filter(Boolean);
@@ -976,15 +981,33 @@ export async function readPreparedAsset(
   if (layout.hostedRoot && segments.length > 1) {
     candidates.push(paths().join(layout.hostedRoot, ...segments));
   }
+  const hardLimit =
+    maxBytes !== undefined
+      ? Math.min(MAX_VISION_ASSET_BYTES, maxBytes)
+      : MAX_VISION_ASSET_BYTES;
+  const mime = mimeFromFilename(normalized);
   for (const path of candidates) {
-    const bytes = await readBytes(path);
-    if (
-      !bytes ||
-      !bytes.byteLength ||
-      bytes.byteLength > MAX_VISION_ASSET_BYTES
-    )
+    const stat = await fileStat(path);
+    if (!stat || stat.size <= 0) continue;
+    if (stat.size > hardLimit) {
+      if (maxBytes !== undefined) {
+        return { bytes: new Uint8Array(0), mime, oversizedBytes: stat.size };
+      }
       continue;
-    return { bytes, mime: mimeFromFilename(normalized) };
+    }
+    const bytes = await readBytes(path);
+    if (!bytes || !bytes.byteLength) continue;
+    if (bytes.byteLength > hardLimit) {
+      if (maxBytes !== undefined) {
+        return {
+          bytes: new Uint8Array(0),
+          mime,
+          oversizedBytes: bytes.byteLength,
+        };
+      }
+      continue;
+    }
+    return { bytes, mime };
   }
   return undefined;
 }

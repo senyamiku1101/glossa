@@ -73,22 +73,92 @@ export type ChatPreset = {
   url: string;
   protocol: Protocol;
   urlMode: UrlMode;
+  /** Optional per-protocol endpoints for providers whose Messages/Responses/Chat paths differ. */
+  urls?: Partial<Record<Protocol, { url: string; urlMode?: UrlMode }>>;
 };
 
-/** Public endpoints of common providers. Base URLs get /v1/... appended. */
+/** Public endpoints of common providers (one entry per provider, preferring
+ *  modern Responses / Anthropic Messages protocols whenever supported). */
 export const CHAT_PRESETS: ChatPreset[] = [
-  preset("OpenAI (Responses)", "https://api.openai.com", "openai-responses"),
-  preset("OpenAI (Chat)", "https://api.openai.com"),
+  preset("OpenAI", "https://api.openai.com", "openai-responses", "base", {
+    "openai-responses": { url: "https://api.openai.com" },
+    "openai-chat": { url: "https://api.openai.com" },
+  }),
   preset("Anthropic", "https://api.anthropic.com", "anthropic-messages"),
-  preset("DeepSeek", "https://api.deepseek.com"),
-  preset("Kimi (Moonshot)", "https://api.moonshot.cn"),
+  preset(
+    "DeepSeek",
+    "https://api.deepseek.com/anthropic",
+    "anthropic-messages",
+    "base",
+    {
+      "anthropic-messages": { url: "https://api.deepseek.com/anthropic" },
+      "openai-chat": { url: "https://api.deepseek.com" },
+    },
+  ),
+  preset(
+    "Kimi (Moonshot)",
+    "https://api.moonshot.cn/anthropic",
+    "anthropic-messages",
+    "base",
+    {
+      "anthropic-messages": { url: "https://api.moonshot.cn/anthropic" },
+      "openai-chat": { url: "https://api.moonshot.cn" },
+    },
+  ),
+  preset(
+    "智谱 GLM",
+    "https://open.bigmodel.cn/api/anthropic",
+    "anthropic-messages",
+    "base",
+    {
+      "anthropic-messages": { url: "https://open.bigmodel.cn/api/anthropic" },
+      "openai-chat": { url: "https://open.bigmodel.cn/api/paas/v4" },
+    },
+  ),
+  preset(
+    "MiniMax",
+    "https://api.minimaxi.com/anthropic",
+    "anthropic-messages",
+    "base",
+    {
+      "anthropic-messages": { url: "https://api.minimaxi.com/anthropic" },
+      "openai-chat": { url: "https://api.minimaxi.com" },
+    },
+  ),
   preset(
     "通义千问 (DashScope)",
-    "https://dashscope.aliyuncs.com/compatible-mode",
+    "https://dashscope.aliyuncs.com/apps/anthropic",
+    "anthropic-messages",
+    "base",
+    {
+      "anthropic-messages": {
+        url: "https://dashscope.aliyuncs.com/apps/anthropic",
+      },
+      "openai-chat": {
+        url: "https://dashscope.aliyuncs.com/compatible-mode",
+      },
+    },
   ),
-  preset("智谱 GLM", "https://open.bigmodel.cn/api/paas/v4"),
-  preset("豆包 (火山方舟)", "https://ark.cn-beijing.volces.com/api/v3"),
-  preset("MiniMax", "https://api.minimaxi.com"),
+  preset(
+    "豆包 (火山方舟)",
+    "https://ark.cn-beijing.volces.com/api/v3",
+    "openai-responses",
+    "base",
+    {
+      "openai-responses": { url: "https://ark.cn-beijing.volces.com/api/v3" },
+      "openai-chat": { url: "https://ark.cn-beijing.volces.com/api/v3" },
+    },
+  ),
+  preset(
+    "OpenRouter",
+    "https://openrouter.ai/api",
+    "openai-responses",
+    "base",
+    {
+      "openai-responses": { url: "https://openrouter.ai/api" },
+      "openai-chat": { url: "https://openrouter.ai/api" },
+    },
+  ),
   preset("MiniMax Global", "https://api.minimax.io"),
   preset("腾讯混元", "https://api.hunyuan.cloud.tencent.com"),
   preset("百度千帆", "https://qianfan.baidubce.com/v2"),
@@ -102,7 +172,6 @@ export const CHAT_PRESETS: ChatPreset[] = [
     "openai-chat",
     "full",
   ),
-  preset("OpenRouter", "https://openrouter.ai/api"),
   preset("xAI", "https://api.x.ai"),
   preset("Groq", "https://api.groq.com/openai"),
   preset("Mistral", "https://api.mistral.ai"),
@@ -116,22 +185,6 @@ export const CHAT_PRESETS: ChatPreset[] = [
   preset("Fireworks AI", "https://api.fireworks.ai/inference"),
   preset("Hugging Face", "https://router.huggingface.co"),
   preset("Ollama (local)", "http://localhost:11434"),
-];
-
-export const MODEL_PRESETS = [
-  "gpt-5",
-  "gpt-5-mini",
-  "gpt-4o-mini",
-  "claude-opus-5",
-  "claude-sonnet-5",
-  "claude-haiku-4-5",
-  "deepseek-chat",
-  "deepseek-reasoner",
-  "gemini-2.5-flash",
-  "gemini-2.5-pro",
-  "qwen-plus",
-  "glm-4.6",
-  "kimi-k2-0905-preview",
 ];
 
 export const EMBED_PRESETS: { name: string; url: string }[] = [
@@ -153,25 +206,53 @@ export const EMBED_PRESETS: { name: string; url: string }[] = [
   { name: "Ollama (local)", url: "http://localhost:11434/v1/embeddings" },
 ];
 
-export const EMBED_MODEL_PRESETS = [
-  "text-embedding-3-small",
-  "text-embedding-3-large",
-  "BAAI/bge-m3",
-  "Qwen/Qwen3-Embedding-8B",
-  "text-embedding-v4",
-  "embedding-3",
-  "doubao-embedding-text-240715",
-  "gemini-embedding-001",
-  "nomic-embed-text",
-];
-
 function preset(
   name: string,
   url: string,
   protocol: Protocol = "openai-chat",
   urlMode: UrlMode = "base",
+  urls?: Partial<Record<Protocol, { url: string; urlMode?: UrlMode }>>,
 ): ChatPreset {
-  return { name, url, protocol, urlMode };
+  return { name, url, protocol, urlMode, ...(urls ? { urls } : {}) };
+}
+
+function normalizePresetKey(url: string): string {
+  return url
+    .trim()
+    .split("?", 1)[0]
+    .replace(/\/+$/, "")
+    .replace(/\/(chat\/completions|responses|messages|embeddings|models)$/, "")
+    .replace(/\/v\d+$/i, "")
+    .toLowerCase();
+}
+
+/**
+ * When the user switches `protocol` while using a known provider's Base URL,
+ * automatically map to that provider's official Base URL for the new protocol
+ * (e.g. DeepSeek `.../anthropic` <-> root). Returns `undefined` for custom URLs.
+ */
+export function resolveProviderUrlForProtocol(
+  currentUrl: string,
+  nextProtocol: Protocol,
+): { url: string; urlMode: UrlMode } | undefined {
+  const key = normalizePresetKey(currentUrl);
+  if (!key) return undefined;
+  for (const entry of CHAT_PRESETS) {
+    const known = new Set<string>([normalizePresetKey(entry.url)]);
+    for (const alt of Object.values(entry.urls || {})) {
+      if (alt?.url) known.add(normalizePresetKey(alt.url));
+    }
+    if (!known.has(key)) continue;
+    const mapped = entry.urls?.[nextProtocol];
+    if (mapped) {
+      return { url: mapped.url, urlMode: mapped.urlMode ?? "base" };
+    }
+    if (entry.protocol === nextProtocol) {
+      return { url: entry.url, urlMode: entry.urlMode };
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 /**

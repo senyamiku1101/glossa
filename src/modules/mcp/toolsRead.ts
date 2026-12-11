@@ -7,6 +7,11 @@ import {
   jsonToolResult,
   type McpToolDef,
 } from "../../utils/mcpProtocol";
+import {
+  matchReferencesBatch,
+  type LibraryCandidate,
+  type ReferenceQuery,
+} from "../../utils/referenceMatch";
 import { io } from "../../utils/paths";
 import { getPDFPlainText } from "../pdf";
 import { getStateForPDF } from "../markdownPrep/queue";
@@ -1746,6 +1751,199 @@ export function createReadTools(
     },
   };
 
+  const referencesMatch: McpToolDef = {
+    name: "references_match",
+    description:
+      "Batch-match up to 120 reference entries (DOI, arXiv ID, ISBN, title, authors, year, or raw citation line) against the Zotero library in a single call. Reports matched itemKeys, confidence, PDF/Markdown readiness, uncertain candidates, and clickable glossa://item links.",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      properties: {
+        references: {
+          type: "array",
+          minItems: 1,
+          maxItems: 120,
+          items: {
+            type: "object",
+            properties: {
+              refId: {
+                type: "string",
+                description: 'Citation marker such as "[1]" or "Ref 1".',
+              },
+              title: { type: "string" },
+              authors: {
+                type: "string",
+                description:
+                  'Author names string (e.g. "Ffowcs Williams, J. E.; Hawkings, D. L.").',
+              },
+              year: {
+                type: "string",
+                description: '4-digit publication year (e.g. "1969").',
+              },
+              doi: { type: "string" },
+              arxivId: { type: "string" },
+              isbn: { type: "string" },
+              raw: {
+                type: "string",
+                description: "Original unparsed reference string fallback.",
+              },
+            },
+          },
+          description: "List of reference objects extracted from a paper.",
+        },
+        libraryID: { type: "integer", minimum: 1 },
+        allLibraries: {
+          type: "boolean",
+          description:
+            "Search across all personal and group libraries (default: false).",
+        },
+        includeReadiness: {
+          type: "boolean",
+          description:
+            "Check PDF attachment and Glossa Markdown readiness for matched items (default: true).",
+        },
+      },
+      required: ["references"],
+      additionalProperties: false,
+    },
+    async handler(args) {
+      const rawRefs = args["references"];
+      if (!Array.isArray(rawRefs) || rawRefs.length === 0) {
+        throw new McpToolError(
+          "INVALID_PARAMS",
+          '"references" must be a non-empty array.',
+        );
+      }
+      if (rawRefs.length > 120) {
+        throw new McpToolError(
+          "INVALID_PARAMS",
+          "At most 120 references can be matched in one call; split larger lists into batches.",
+        );
+      }
+
+      const queries: ReferenceQuery[] = rawRefs.map((entry, idx) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          throw new McpToolError(
+            "INVALID_PARAMS",
+            `references[${idx}] must be an object.`,
+          );
+        }
+        const rec = entry as Record<string, unknown>;
+        return {
+          ...(typeof rec.refId === "string" ? { refId: rec.refId } : {}),
+          ...(typeof rec.title === "string" ? { title: rec.title } : {}),
+          ...(typeof rec.authors === "string" || Array.isArray(rec.authors)
+            ? {
+                authors: Array.isArray(rec.authors)
+                  ? rec.authors.filter(
+                      (a): a is string => typeof a === "string",
+                    )
+                  : rec.authors,
+              }
+            : {}),
+          ...(typeof rec.year === "string" || typeof rec.year === "number"
+            ? { year: rec.year }
+            : {}),
+          ...(typeof rec.doi === "string" ? { doi: rec.doi } : {}),
+          ...(typeof rec.arxivId === "string" ? { arxivId: rec.arxivId } : {}),
+          ...(typeof rec.isbn === "string" ? { isbn: rec.isbn } : {}),
+          ...(typeof rec.raw === "string" ? { raw: rec.raw } : {}),
+        };
+      });
+
+      const allLibraries = optBool(args, "allLibraries", false);
+      const includeReadiness = optBool(args, "includeReadiness", true);
+      const libraryIDs = allLibraries
+        ? (Zotero.Libraries.getAll() || []).map((l) => l.libraryID)
+        : [resolveLibraryID(args)];
+
+      const itemByComposite = new Map<string, Zotero.Item>();
+      const candidates: LibraryCandidate[] = [];
+
+      for (const libID of libraryIDs) {
+        const all = await Zotero.Items.getAll(libID, true, false);
+        for (const item of all) {
+          if (!item || (item as any).deleted || !item.isRegularItem?.()) {
+            continue;
+          }
+          const comp = `${item.libraryID}/${item.key}`;
+          itemByComposite.set(comp, item);
+          candidates.push({
+            itemKey: item.key,
+            libraryID: item.libraryID,
+            title: safeField(item, "title"),
+            creators: formatCreators(item),
+            year: extractYear(safeField(item, "date")),
+            doi: safeField(item, "DOI") || undefined,
+            isbn: safeField(item, "ISBN") || undefined,
+            url: safeField(item, "url") || undefined,
+            extra: safeField(item, "extra") || undefined,
+          });
+        }
+      }
+
+      const batch = matchReferencesBatch(queries, candidates);
+
+      if (includeReadiness) {
+        const readinessCache = new Map<
+          string,
+          { hasPdf: boolean; glossaBodyReady: boolean }
+        >();
+        const enrich = async (summary?: {
+          libraryID: number;
+          itemKey: string;
+          hasPdf?: boolean;
+          glossaBodyReady?: boolean;
+        }) => {
+          if (!summary) return;
+          const comp = `${summary.libraryID}/${summary.itemKey}`;
+          let cached = readinessCache.get(comp);
+          if (!cached) {
+            const zItem = itemByComposite.get(comp);
+            const pdfs = zItem ? getPdfAttachmentsForItem(zItem) : [];
+            let ready = false;
+            for (const pdf of pdfs) {
+              try {
+                if (await deps.findPreparedBody(pdf)) {
+                  ready = true;
+                  break;
+                }
+              } catch {
+                // Ignore scan errors.
+              }
+            }
+            cached = { hasPdf: pdfs.length > 0, glossaBodyReady: ready };
+            readinessCache.set(comp, cached);
+          }
+          summary.hasPdf = cached.hasPdf;
+          summary.glossaBodyReady = cached.glossaBodyReady;
+        };
+
+        for (const row of batch.results) {
+          if (row.match) await enrich(row.match);
+          if (row.candidates) {
+            for (const c of row.candidates) await enrich(c);
+          }
+        }
+      }
+
+      return jsonToolResult(
+        {
+          libraryIDs,
+          libraryItemCount: candidates.length,
+          summary: batch.summary,
+          results: batch.results,
+        },
+        {
+          total: batch.summary.total,
+          matched: batch.summary.matchedCount,
+          uncertain: batch.summary.uncertainCount,
+          unmatched: batch.summary.unmatchedCount,
+        },
+      );
+    },
+  };
+
   return [
     librariesList,
     itemsSearch,
@@ -1758,6 +1956,7 @@ export function createReadTools(
     citationStylesList,
     citationFormat,
     bibliographyExport,
+    referencesMatch,
   ];
 }
 

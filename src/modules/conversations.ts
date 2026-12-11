@@ -1,4 +1,18 @@
 import { config } from "../../package.json";
+import type { AgentApprovalBatch } from "../utils/agentApproval";
+import type { AgentStepSummary } from "../utils/agentLoop";
+import type {
+  LiveContextDetail,
+  TurnContextSnapshot,
+} from "../utils/contextMetrics";
+import {
+  GLOBAL_CONVERSATION_KEY,
+  recordRelatedItems,
+  workspaceConversationFileName,
+  type ScopeItemRef,
+  type SessionContextMeta,
+  type TurnContextAnchor,
+} from "../utils/workspaceScope";
 import { conversationsDir, io, paths } from "../utils/paths";
 import {
   conversationFileName,
@@ -17,10 +31,22 @@ export type Pending = {
   reasoning: string;
   /** Set only while a collaborative draft or a review is streaming. */
   stage?: "translating" | "reviewing";
+  /** Live tool-call steps while an Agent turn is executing. */
+  steps?: AgentStepSummary[];
+  /** Proposed write actions awaiting user approval during a paused Agent turn. */
+  approval?: AgentApprovalBatch;
+  /** Live context occupancy & per-round breakdown for the active turn. */
+  contextSnapshot?: TurnContextSnapshot;
+  /** Ephemeral expanded detail (system prompt, tool schema weights, snippets). */
+  contextDetail?: LiveContextDetail;
+  /** Turn context anchor for the live pending user bubble. */
+  turnContext?: TurnContextAnchor;
 };
 export type Session = SessionRecord & {
   pending?: Pending;
   failed?: { display: string; error: string };
+  /** Ephemeral in-memory detail for the most recent committed turn (never persisted). */
+  lastContextDetail?: LiveContextDetail;
 };
 export type Conversation = {
   key: string;
@@ -32,7 +58,8 @@ export type Conversation = {
 };
 export type StoreEvent = {
   key: string;
-  kind: "loaded" | "changed" | "delta" | "busy" | "session";
+  kind: "loaded" | "changed" | "pending" | "delta" | "busy" | "session";
+  sessionId?: string;
 };
 
 function blankSession(): Session {
@@ -51,6 +78,8 @@ export class ConversationStore {
   private convos = new Map<string, Conversation>();
   private loads = new Map<string, Promise<Conversation>>();
   private writes = new Map<string, Promise<void>>();
+  private pendingSaves = new Set<string>();
+  private saveLoops = new Set<string>();
   private listeners = new Set<(event: StoreEvent) => void>();
   private notifierID?: string;
   busyKey?: string;
@@ -83,10 +112,10 @@ export class ConversationStore {
     return () => this.listeners.delete(listener);
   }
 
-  private emit(key: string, kind: StoreEvent["kind"]) {
+  private emit(key: string, kind: StoreEvent["kind"], sessionId?: string) {
     for (const listener of this.listeners) {
       try {
-        listener({ key, kind });
+        listener(sessionId ? { key, kind, sessionId } : { key, kind });
       } catch (error) {
         ztoolkit.log("[Glossa] conversation listener failed", error);
       }
@@ -126,6 +155,7 @@ export class ConversationStore {
       if (
         key !== this.busyKey &&
         key !== "none" &&
+        key !== GLOBAL_CONVERSATION_KEY &&
         convo.loaded &&
         !convo.storageError &&
         !this.writes.has(key) &&
@@ -173,7 +203,20 @@ export class ConversationStore {
     const convo = this.get(key);
     if (!convo.loaded || convo.storageError) return;
     const current = this.active(key);
-    if (!current.turns.length && !current.pending && !current.failed)
+    const hasCustomContext = Boolean(
+      current.context?.pinnedItems?.length ||
+      current.context?.pinnedCollections?.length ||
+      current.context?.pinnedLibraries?.length ||
+      current.context?.pinnedCollection ||
+      current.context?.pinnedLibrary,
+    );
+    if (
+      !current.turns.length &&
+      !current.pending &&
+      !current.failed &&
+      !current.title &&
+      !hasCustomContext
+    )
       return current;
     const session = blankSession();
     convo.sessions.push(session);
@@ -199,6 +242,42 @@ export class ConversationStore {
     session.title = name;
     this.save(this.get(key));
     this.emit(key, "changed");
+  }
+
+  /** Update pinned/related research context metadata for one session. */
+  updateSessionContext(
+    key: string,
+    id: string,
+    updater: (prev: SessionContextMeta) => SessionContextMeta,
+  ) {
+    const convo = this.get(key);
+    const session = this.session(key, id);
+    if (!convo.loaded || convo.storageError || !session) return;
+    const next = updater(session.context || {});
+    const hasData = Boolean(
+      next.pinnedItems?.length ||
+      next.pinnedCollections?.length ||
+      next.pinnedLibraries?.length ||
+      next.pinnedCollection ||
+      next.pinnedLibrary ||
+      next.relatedItems?.length,
+    );
+    session.context = hasData ? next : undefined;
+    this.save(convo);
+    this.emit(key, "changed");
+  }
+
+  /** Record user-initiated papers for local history filtering (never injected into prompts). */
+  recordSessionRelatedItems(
+    key: string,
+    id: string,
+    items: readonly ScopeItemRef[],
+  ) {
+    if (!items.length) return;
+    this.updateSessionContext(key, id, (prev) => ({
+      ...prev,
+      relatedItems: recordRelatedItems(prev.relatedItems, items),
+    }));
   }
 
   deleteSession(key: string, id: string) {
@@ -273,11 +352,21 @@ export class ConversationStore {
     this.emit(key || previous || "none", "busy");
   }
 
-  startPending(key: string, id: string, display: string) {
+  startPending(
+    key: string,
+    id: string,
+    display: string,
+    turnContext?: TurnContextAnchor,
+  ) {
     const session = this.session(key, id);
     if (!session) return;
     session.failed = undefined;
-    session.pending = { display, text: "", reasoning: "" };
+    session.pending = {
+      display,
+      text: "",
+      reasoning: "",
+      ...(turnContext ? { turnContext } : {}),
+    };
     this.emit(key, "changed");
   }
 
@@ -286,10 +375,67 @@ export class ConversationStore {
     if (!pending) return;
     pending.text = text;
     pending.reasoning = reasoning;
-    this.emit(key, "delta");
+    this.emit(key, "delta", id);
   }
 
-  /** Phase label for the current pending turn. Emits `changed`, not `delta`.
+  /** Update live Agent tool-call steps for the active pending turn. */
+  updatePendingSteps(key: string, id: string, steps: AgentStepSummary[]) {
+    const pending = this.session(key, id)?.pending;
+    if (!pending) return;
+    pending.steps = steps;
+    this.emit(key, "pending", id);
+  }
+
+  /** Update live context occupancy & per-round breakdown for the pending turn. */
+  updatePendingContext(
+    key: string,
+    id: string,
+    snapshot: TurnContextSnapshot,
+    detail?: LiveContextDetail,
+  ) {
+    const pending = this.session(key, id)?.pending;
+    if (!pending) return;
+    pending.contextSnapshot = snapshot;
+    if (detail) pending.contextDetail = detail;
+    this.emit(key, "pending", id);
+  }
+
+  /** Set or clear the inline write approval batch on the active pending turn. */
+  setPendingApproval(
+    key: string,
+    id: string,
+    approval: AgentApprovalBatch | undefined,
+  ) {
+    const pending = this.session(key, id)?.pending;
+    if (!pending) return;
+    pending.approval = approval;
+    this.emit(key, "pending", id);
+  }
+
+  /** Toggle selection of a single write item inside an active approval batch. */
+  setPendingApprovalItemSelected(
+    key: string,
+    id: string,
+    callId: string,
+    selected: boolean,
+  ) {
+    const approval = this.session(key, id)?.pending?.approval;
+    if (!approval) return;
+    const item = approval.items.find((entry) => entry.callId === callId);
+    if (!item || item.selected === selected) return;
+    item.selected = selected;
+    this.emit(key, "pending", id);
+  }
+
+  /** Clear intermediate pre-tool text before the next Agent step streams. */
+  resetPendingText(key: string, id: string) {
+    const pending = this.session(key, id)?.pending;
+    if (!pending) return;
+    pending.text = "";
+    this.emit(key, "delta", id);
+  }
+
+  /** Phase label for the current pending turn. Emits `pending`, not `delta`.
    * A real phase change clears the previous phase's streamed text so it is
    * never shown as output of the new phase. */
   setPendingStage(
@@ -304,12 +450,15 @@ export class ConversationStore {
       pending.reasoning = "";
     }
     pending.stage = stage;
-    this.emit(key, "changed");
+    this.emit(key, "pending", id);
   }
 
   commitPending(key: string, id: string, question: Turn, answer: Turn) {
     const session = this.session(key, id);
     if (!session) return;
+    if (session.pending?.contextDetail) {
+      session.lastContextDetail = session.pending.contextDetail;
+    }
     session.pending = undefined;
     session.turns.push(question, answer);
     if (!session.title) session.title = sessionTitle(session.turns);
@@ -330,6 +479,7 @@ export class ConversationStore {
   private forget(key: string) {
     const path = this.filePath(key);
     const loading = this.loads.get(key);
+    this.pendingSaves.delete(key);
     this.convos.delete(key);
     this.loads.delete(key);
     if (path)
@@ -341,7 +491,35 @@ export class ConversationStore {
       });
   }
 
+  /** Clear a transient storage error and retry persisting or reloading the bucket. */
+  retryStorage(key: string) {
+    const convo = this.convos.get(key);
+    if (!convo || !convo.storageError) return;
+    convo.storageError = false;
+    if (!convo.loaded) {
+      void this.ensureLoaded(key, convo.label);
+      return;
+    }
+    this.save(convo);
+    this.emit(key, "changed");
+  }
+
   private filePath(key: string) {
+    if (key.startsWith("ws:")) {
+      const wsName = workspaceConversationFileName(key, (libraryID) => {
+        const library = Zotero.Libraries.get(libraryID);
+        if (!library) return undefined;
+        if (library.libraryType === "user") return { type: "user" };
+        if (library.libraryType === "group") {
+          return {
+            type: "group",
+            groupID: Zotero.Groups.getGroupIDFromLibraryID(libraryID),
+          };
+        }
+        return undefined;
+      });
+      return wsName ? paths().join(conversationsDir(), wsName) : undefined;
+    }
     const [libraryIDText, itemKey] = key.split("/");
     const libraryID = Number(libraryIDText);
     if (!itemKey || !Number.isInteger(libraryID)) return;
@@ -375,17 +553,40 @@ export class ConversationStore {
     return data;
   }
 
+  /**
+   * Coalesce rapid mutations into a single in-flight write loop per bucket so
+   * multiple updates never queue duplicate full-JSON copies in memory.
+   */
   private save(convo: Conversation) {
     if (convo.storageError) return;
-    const path = this.filePath(convo.key);
-    if (!path) return;
-    const data = serializeSessionFile(convo.label, convo);
-    this.enqueue(convo.key, async () => {
-      await io().makeDirectory(conversationsDir(), {
-        createAncestors: true,
-        ignoreExisting: true,
-      });
-      await io().writeUTF8(path, data, { tmpPath: path + ".tmp" });
+    const key = convo.key;
+    if (!this.filePath(key)) return;
+    this.pendingSaves.add(key);
+    if (this.saveLoops.has(key)) return;
+    this.saveLoops.add(key);
+    this.enqueue(key, async () => {
+      try {
+        while (this.pendingSaves.has(key)) {
+          this.pendingSaves.delete(key);
+          const latest = this.convos.get(key);
+          if (!latest || latest.storageError) break;
+          const path = this.filePath(key);
+          if (!path) break;
+          const data = serializeSessionFile(latest.label, latest);
+          await io().makeDirectory(conversationsDir(), {
+            createAncestors: true,
+            ignoreExisting: true,
+          });
+          await io().writeUTF8(path, data, { tmpPath: path + ".tmp" });
+        }
+      } finally {
+        this.saveLoops.delete(key);
+        // If another mutation arrived right as the loop exited, kick off one more pass.
+        if (this.pendingSaves.has(key)) {
+          const latest = this.convos.get(key);
+          if (latest && !latest.storageError) this.save(latest);
+        }
+      }
     });
   }
 

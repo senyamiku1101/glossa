@@ -44,7 +44,18 @@ type ReaderController = {
 
 const controllers = new Map<string, ReaderController>();
 const toggleButtons = new Set<HTMLButtonElement>();
+const toolbarDocs = new Map<
+  Document,
+  {
+    observer?: MutationObserver;
+    win?: Window;
+    button?: HTMLButtonElement;
+    cleanupUnload?: () => void;
+  }
+>();
+const relocatedDockWindows = new Map<Window, boolean>();
 let registered = false;
+const MAX_RESOLVED_PAGES_CACHE = 40;
 
 function schedule(fn: () => void, ms: number): number | undefined {
   try {
@@ -380,8 +391,13 @@ function bindPdfView(
     inFlightPages.add(pageIndex);
     void loadPageVisualTargets(reader, target, pageIndex)
       .then((list) => {
+        if (disposed) return;
+        if (resolvedPages.size >= MAX_RESOLVED_PAGES_CACHE) {
+          const oldest = resolvedPages.keys().next().value;
+          if (oldest !== undefined) resolvedPages.delete(oldest);
+        }
         resolvedPages.set(pageIndex, { version, list });
-        if (disposed || seq !== moveSeq || !isOverlayEnabled()) return;
+        if (seq !== moveSeq || !isOverlayEnabled()) return;
         const hit = pickVisualTargetAtPoint(list, nx, ny);
         if (hit) showTarget(pageEl, hit);
       })
@@ -502,30 +518,92 @@ function bindPdfView(
   addChatBtn.addEventListener("click", onAddChatClick);
   annotateBtn.addEventListener("click", onAnnotateClick);
 
+  let cleanupDone = false;
+  const dispose = () => {
+    if (cleanupDone) return;
+    cleanupDone = true;
+    disposed = true;
+    unschedule(hideTimer);
+    unschedule(throttleTimer);
+    unschedule(feedbackTimer);
+    unschedule(chatFeedbackTimer);
+    hide();
+    resolvedPages.clear();
+    inFlightPages.clear();
+    safe(() => viewer.removeEventListener("mousemove", onMouseMove));
+    safe(() => viewer.removeEventListener("mousedown", onMouseDown, true));
+    safe(() => viewer.removeEventListener("mouseleave", onMouseLeave));
+    safe(() => bar.removeEventListener("mouseenter", onBarEnter));
+    safe(() => bar.removeEventListener("mouseleave", onBarLeave));
+    safe(() => bar.removeEventListener("mousedown", onBarMouseDown));
+    safe(() => addChatBtn.removeEventListener("click", onAddChatClick));
+    safe(() => annotateBtn.removeEventListener("click", onAnnotateClick));
+    safe(() => styleEl?.parentNode?.removeChild(styleEl));
+  };
+
   return {
     doc: pdfDoc,
     hide,
-    dispose: () => {
-      disposed = true;
-      unschedule(hideTimer);
-      unschedule(throttleTimer);
-      unschedule(feedbackTimer);
-      unschedule(chatFeedbackTimer);
-      hide();
-      safe(() => viewer.removeEventListener("mousemove", onMouseMove));
-      safe(() => viewer.removeEventListener("mousedown", onMouseDown, true));
-      safe(() => viewer.removeEventListener("mouseleave", onMouseLeave));
-      safe(() => bar.removeEventListener("mouseenter", onBarEnter));
-      safe(() => bar.removeEventListener("mouseleave", onBarLeave));
-      safe(() => bar.removeEventListener("mousedown", onBarMouseDown));
-      safe(() => addChatBtn.removeEventListener("click", onAddChatClick));
-      safe(() => annotateBtn.removeEventListener("click", onAnnotateClick));
-      safe(() => styleEl?.parentNode?.removeChild(styleEl));
-    },
+    dispose,
   };
 }
 
+function detachReader(id: string): void {
+  const ctrl = controllers.get(id);
+  if (!ctrl) return;
+  controllers.delete(id);
+  ctrl.disposed = true;
+  unschedule(ctrl.retryTimer);
+  ctrl.retryTimer = undefined;
+  for (const binding of ctrl.bindings.values()) binding.dispose();
+  ctrl.bindings.clear();
+}
+
+function detachToolbarDoc(doc: Document): void {
+  const entry = toolbarDocs.get(doc);
+  if (!entry) return;
+  toolbarDocs.delete(doc);
+  safe(() => entry.cleanupUnload?.());
+  safe(() => entry.observer?.disconnect());
+  if (entry.button) toggleButtons.delete(entry.button);
+}
+
+function isDocDead(doc: Document): boolean {
+  const win = safe(() => doc.defaultView);
+  if (win === null) return true;
+  if (win && win.closed) return true;
+  const root = safe(() => doc.documentElement);
+  if (root && root.isConnected === false) return true;
+  return false;
+}
+
+function pruneClosedReaders(): void {
+  const openReaders = safe(() => Zotero.Reader._readers);
+  const openSet = Array.isArray(openReaders) ? new Set(openReaders) : undefined;
+  for (const [id, ctrl] of [...controllers]) {
+    if (openSet && !openSet.has(ctrl.reader)) {
+      detachReader(id);
+      continue;
+    }
+    for (const [view, binding] of [...ctrl.bindings]) {
+      if (isDocDead(binding.doc)) {
+        binding.dispose();
+        ctrl.bindings.delete(view);
+      }
+    }
+  }
+  for (const [doc] of [...toolbarDocs]) {
+    if (isDocDead(doc)) {
+      detachToolbarDoc(doc);
+    }
+  }
+  for (const btn of [...toggleButtons]) {
+    if (safe(() => btn.isConnected) === false) toggleButtons.delete(btn);
+  }
+}
+
 function attachToReader(reader: _ZoteroTypes.ReaderInstance): void {
+  pruneClosedReaders();
   if (safe(() => reader.type) !== "pdf") return;
   const id =
     safe(() => reader._instanceID) ||
@@ -533,6 +611,10 @@ function attachToReader(reader: _ZoteroTypes.ReaderInstance): void {
     String(reader.itemID || "");
   if (!id) return;
   let ctrl = controllers.get(id);
+  if (ctrl && ctrl.reader !== reader) {
+    detachReader(id);
+    ctrl = undefined;
+  }
   if (!ctrl) {
     ctrl = { reader, bindings: new Map(), disposed: false };
     controllers.set(id, ctrl);
@@ -555,6 +637,27 @@ function attachToReader(reader: _ZoteroTypes.ReaderInstance): void {
       if (pdfWin && pdfDoc) {
         const binding = bindPdfView(reader, pdfWin, pdfDoc);
         if (binding) {
+          const onUnload = () => {
+            safe(() => pdfWin.removeEventListener("unload", onUnload));
+            safe(() => pdfWin.removeEventListener("pagehide", onUnload));
+            binding.dispose();
+            ctrl?.bindings.delete(view);
+            const openReaders = safe(() => Zotero.Reader._readers);
+            if (
+              !ctrl?.bindings.size &&
+              (!openReaders || !openReaders.includes(reader))
+            ) {
+              detachReader(id);
+            }
+          };
+          safe(() => pdfWin.addEventListener("unload", onUnload));
+          safe(() => pdfWin.addEventListener("pagehide", onUnload));
+          const origDispose = binding.dispose;
+          binding.dispose = () => {
+            safe(() => pdfWin.removeEventListener("unload", onUnload));
+            safe(() => pdfWin.removeEventListener("pagehide", onUnload));
+            origDispose();
+          };
           ctrl.bindings.set(view, binding);
           boundAny = true;
         }
@@ -565,6 +668,176 @@ function attachToReader(reader: _ZoteroTypes.ReaderInstance): void {
     }
   };
   tryBind(0);
+}
+
+function isContextPaneCollapsedForWindow(win: Window | undefined): boolean {
+  if (!win) return false;
+  try {
+    const zcp = (win as any).ZoteroContextPane as
+      { collapsed?: boolean } | undefined;
+    if (typeof zcp?.collapsed === "boolean") return zcp.collapsed;
+    const pane =
+      (win.document.querySelector("context-pane") as HTMLElement | null) ||
+      (win.document.getElementById(
+        "zotero-context-pane",
+      ) as HTMLElement | null);
+    if (!pane) return true;
+    const attr = pane.getAttribute("collapsed");
+    if (attr !== null && attr !== "false") return true;
+    return pane.getBoundingClientRect().width <= 2;
+  } catch {
+    return false;
+  }
+}
+
+function resolveMainWindowForToolbarDoc(doc: Document): Window | undefined {
+  const topWin = safe(() => doc.defaultView?.top);
+  const mains = safe(() => Zotero.getMainWindows()) || [];
+  return (
+    mains.find((w) => w === topWin || w === doc.defaultView) ||
+    safe(() => Zotero.getMainWindow())
+  );
+}
+
+function syncToolbarDocRelocation(doc: Document, mainWin?: Window): void {
+  const win = mainWin || resolveMainWindowForToolbarDoc(doc);
+  const dockOpen = Boolean(win && relocatedDockWindows.get(win));
+  const hideContextBtn = dockOpen && isContextPaneCollapsedForWindow(win);
+  safe(() =>
+    doc.documentElement?.classList.toggle("glossa-dock-open", dockOpen),
+  );
+
+  // Clear previous relocation tag first so toggling back always restores cleanly.
+  const prev = safe(
+    () =>
+      Array.from(
+        doc.querySelectorAll<HTMLElement>('[data-glossa-relocated="1"]'),
+      ) as HTMLElement[],
+  );
+  if (prev) {
+    for (const el of prev) delete el.dataset.glossaRelocated;
+  }
+  if (!hideContextBtn) return;
+
+  // 1. Direct selector match for Zotero's reader context-pane toggle button.
+  const direct = safe(() =>
+    doc.querySelector<HTMLElement>(
+      'button.toggle-context-pane, button.context-pane, button[class*="context-pane"], button[class*="right-pane"], button[data-l10n-id*="context-pane"], button[data-l10n-id*="right-pane"]',
+    ),
+  );
+  if (direct && !direct.className.includes("glossa")) {
+    direct.dataset.glossaRelocated = "1";
+    return;
+  }
+
+  // 2. Structural fallback: when ZoteroContextPane is collapsed, Zotero mounts
+  //    the single `[◫]` reopen button immediately after the Find (`🔍`) button
+  //    at the very end of the right toolbar group.
+  const findBtn = safe(() =>
+    doc.querySelector<HTMLElement>(
+      'button.toolbar-button.find, button.find, #viewFind, button[data-l10n-id*="find"]',
+    ),
+  );
+  const next = findBtn?.nextElementSibling as HTMLElement | null | undefined;
+  if (
+    next &&
+    next.tagName === "BUTTON" &&
+    !next.nextElementSibling &&
+    !next.className.includes("glossa")
+  ) {
+    next.dataset.glossaRelocated = "1";
+  }
+}
+
+function trackToolbarDoc(doc: Document, anchor?: HTMLElement): void {
+  if (toolbarDocs.has(doc)) return;
+  const mainWin = resolveMainWindowForToolbarDoc(doc);
+  const docWin = safe(() => doc.defaultView) || undefined;
+  const entry: {
+    observer?: MutationObserver;
+    win?: Window;
+    button?: HTMLButtonElement;
+    cleanupUnload?: () => void;
+  } = {
+    win: mainWin,
+    ...(anchor && String(anchor.tagName || "").toUpperCase() === "BUTTON"
+      ? { button: anchor as HTMLButtonElement }
+      : {}),
+  };
+  const toolbarRoot =
+    safe(() => anchor?.closest?.(".toolbar, [role='toolbar']")) ||
+    safe(() => doc.querySelector?.(".toolbar, [role='toolbar']")) ||
+    anchor?.parentElement ||
+    doc.body;
+  const MO = safe(
+    () => (doc.defaultView as any)?.MutationObserver as typeof MutationObserver,
+  );
+  if (MO && toolbarRoot) {
+    let syncing = false;
+    const obs = new MO(() => {
+      if (syncing) return;
+      syncing = true;
+      try {
+        syncToolbarDocRelocation(doc, entry.win);
+      } finally {
+        syncing = false;
+      }
+    });
+    safe(() => obs.observe(toolbarRoot, { childList: true, subtree: true }));
+    entry.observer = obs;
+  }
+  if (docWin) {
+    const onUnload = () => detachToolbarDoc(doc);
+    safe(() => docWin.addEventListener("unload", onUnload));
+    safe(() => docWin.addEventListener("pagehide", onUnload));
+    entry.cleanupUnload = () => {
+      safe(() => docWin.removeEventListener("unload", onUnload));
+      safe(() => docWin.removeEventListener("pagehide", onUnload));
+    };
+  }
+  toolbarDocs.set(doc, entry);
+}
+
+/**
+ * Called by the global Glossa dock whenever dock open state or Zotero's native
+ * context pane collapse state changes: while Glossa is docked in a PDF tab and
+ * Zotero's right sidebar is collapsed, relocate the `[◫]` reopen button out of
+ * the left PDF toolbar into Zotero's far top-right titlebar slot.
+ */
+export function syncReaderContextToggleRelocation(
+  win: Window,
+  dockOpen: boolean,
+): void {
+  if (dockOpen) relocatedDockWindows.set(win, true);
+  else relocatedDockWindows.delete(win);
+
+  // Also discover reader toolbar documents that were already open before reload.
+  const openReaders = safe(() => Zotero.Reader._readers) || [];
+  for (const reader of openReaders) {
+    const rDoc = safe(() => (reader as any)._iframeWindow?.document) as
+      Document | undefined;
+    if (rDoc && !toolbarDocs.has(rDoc)) {
+      if (!rDoc.getElementById("glossa-toolbar-style")) {
+        const style = rDoc.createElement("style");
+        style.id = "glossa-toolbar-style";
+        style.textContent = TOOLBAR_BTN_STYLE;
+        (rDoc.head || rDoc.documentElement)?.appendChild(style);
+      }
+      trackToolbarDoc(rDoc);
+    }
+  }
+
+  pruneClosedReaders();
+  for (const [doc, entry] of [...toolbarDocs]) {
+    if (!safe(() => doc.defaultView && doc.documentElement?.isConnected)) {
+      detachToolbarDoc(doc);
+      continue;
+    }
+    const owner = entry.win || resolveMainWindowForToolbarDoc(doc);
+    if (!owner || owner === win) {
+      syncToolbarDocRelocation(doc, win);
+    }
+  }
 }
 
 function onRenderToolbar(event: ToolbarEvent): void {
@@ -586,6 +859,9 @@ function onRenderToolbar(event: ToolbarEvent): void {
   });
   toggleButtons.add(button);
   event.append(button);
+
+  trackToolbarDoc(doc, button);
+  syncToolbarDocRelocation(doc);
   attachToReader(event.reader);
 }
 
@@ -607,13 +883,25 @@ export function unregisterReaderOverlay(): void {
   if (!registered) return;
   registered = false;
   Zotero.Reader.unregisterEventListener("renderToolbar", onRenderToolbar);
-  for (const ctrl of controllers.values()) {
-    ctrl.disposed = true;
-    unschedule(ctrl.retryTimer);
-    for (const binding of ctrl.bindings.values()) binding.dispose();
-    ctrl.bindings.clear();
+  for (const id of [...controllers.keys()]) {
+    detachReader(id);
   }
   controllers.clear();
+  for (const [doc] of [...toolbarDocs]) {
+    detachToolbarDoc(doc);
+    safe(() => doc.documentElement?.classList.remove("glossa-dock-open"));
+    const prev = safe(
+      () =>
+        Array.from(
+          doc.querySelectorAll<HTMLElement>('[data-glossa-relocated="1"]'),
+        ) as HTMLElement[],
+    );
+    if (prev) {
+      for (const el of prev) delete el.dataset.glossaRelocated;
+    }
+  }
+  toolbarDocs.clear();
+  relocatedDockWindows.clear();
   for (const button of toggleButtons) {
     safe(() => button.parentNode?.removeChild(button));
   }
@@ -627,6 +915,9 @@ const FRAME_ICON_OFF_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12" opacity="0.65"/><rect x="5.5" y="5.5" width="7" height="7" rx="1.2" opacity="0.55"/><line x1="2.5" y1="15.5" x2="15.5" y2="2.5" stroke-width="1.8"/></svg>';
 
 const TOOLBAR_BTN_STYLE = `
+:root.glossa-dock-open button[data-glossa-relocated="1"] {
+  display: none !important;
+}
 .glossa-visual-toggle {
   display: inline-flex;
   align-items: center;

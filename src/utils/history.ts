@@ -2,7 +2,21 @@
  * Conversation history as plain data. Pure functions only; loaded on its
  * own by scripts/check-logic.mjs, so imports must be `import type`.
  */
+import type { AgentStepSummary } from "./agentLoop";
+import type {
+  AgentRoundMetric,
+  TokenUsage,
+  ToolCallMetric,
+  TurnContextSnapshot,
+} from "./contextMetrics";
 import type { ChatMessage } from "./protocol";
+import type {
+  PinnedCollectionRef,
+  PinnedLibraryRef,
+  ScopeItemRef,
+  SessionContextMeta,
+  TurnContextAnchor,
+} from "./workspaceScope";
 
 export type Turn = {
   role: "user" | "assistant";
@@ -24,6 +38,22 @@ export type Turn = {
    * a later review.
    */
   translation?: TranslationInfo;
+  /**
+   * Compact tool-call trace recorded for an Agent assistant turn. Saved for
+   * local inspection only; never replayed as raw tool payloads to the model.
+   */
+  agentSteps?: AgentStepSummary[];
+  /**
+   * Compact per-turn context occupancy & per-round breakdown recorded for the
+   * Context Inspector UI; never replayed to the model.
+   */
+  contextSnapshot?: TurnContextSnapshot;
+  /**
+   * Immutable scope/paper anchor captured when a user turn was asked. Replayed
+   * as a compact 1-line header on later turns so switching papers never makes
+   * the model doubt earlier answers.
+   */
+  turnContext?: TurnContextAnchor;
 };
 
 export type TranslationMode = "quick" | "collaborative" | "review";
@@ -140,6 +170,70 @@ function readTranslation(value: unknown): TranslationInfo | undefined {
 export const HISTORY_VERSION = 1;
 
 /**
+ * Format a compact 1-line immutable turn-context header for historical user
+ * messages during multi-turn replay (~20–35 tokens, zero prompt bloat).
+ */
+export function formatTurnContextReplayHeader(
+  anchor: TurnContextAnchor,
+  exchangeNumber?: number,
+): string {
+  const prefix =
+    exchangeNumber !== undefined
+      ? `Turn ${exchangeNumber} context`
+      : "Turn context";
+  const parts: string[] = [];
+  if (anchor.activeItem) {
+    const a = anchor.activeItem;
+    const meta = [
+      `${a.libraryID}/${a.itemKey}`,
+      a.authors ? clip(a.authors, 48) : undefined,
+      a.year !== undefined ? String(a.year) : undefined,
+      a.page !== undefined ? `p.${a.page}` : undefined,
+    ]
+      .filter(Boolean)
+      .join(", ");
+    parts.push(`Active paper: "${clip(a.title, 90)}" (${meta})`);
+  }
+  if (anchor.items?.length) {
+    const others = anchor.activeItem
+      ? anchor.items.filter(
+          (it) =>
+            !(
+              it.libraryID === anchor.activeItem!.libraryID &&
+              it.itemKey === anchor.activeItem!.itemKey
+            ),
+        )
+      : anchor.items;
+    if (others.length) {
+      const list = others
+        .slice(0, 5)
+        .map((it) => `"${clip(it.title, 48)}" (${it.libraryID}/${it.itemKey})`)
+        .join("; ");
+      parts.push(
+        `Papers (${others.length}): ${list}${others.length > 5 ? "…" : ""}`,
+      );
+    }
+  }
+  if (anchor.collections?.length) {
+    const list = anchor.collections
+      .slice(0, 4)
+      .map((c) => `"${clip(c.name, 40)}" (${c.libraryID}/${c.collectionKey})`)
+      .join("; ");
+    parts.push(
+      `Collections: ${list}${anchor.collections.length > 4 ? "…" : ""}`,
+    );
+  }
+  if (anchor.libraries?.length) {
+    const list = anchor.libraries
+      .slice(0, 4)
+      .map((l) => `"${clip(l.name, 40)}" (lib=${l.libraryID})`)
+      .join("; ");
+    parts.push(`Libraries: ${list}`);
+  }
+  return parts.length ? `[${prefix} · ${parts.join(" | ")}]` : "";
+}
+
+/**
  * Messages for one request: the stored turns plus the full prompt of the
  * new question, cut to the last `limit` messages (null = no limit).
  */
@@ -148,8 +242,23 @@ export function buildHistory(
   prompt: string,
   limit: number | null,
 ): ChatMessage[] {
+  let exchangeNumber = 0;
   const all: ChatMessage[] = [
-    ...turns.map((turn) => ({ role: turn.role, content: turn.content })),
+    ...turns.map((turn) => {
+      if (turn.role === "user") {
+        exchangeNumber++;
+        if (turn.turnContext) {
+          const header = formatTurnContextReplayHeader(
+            turn.turnContext,
+            exchangeNumber,
+          );
+          if (header) {
+            return { role: turn.role, content: `${header}\n${turn.content}` };
+          }
+        }
+      }
+      return { role: turn.role, content: turn.content };
+    }),
     { role: "user", content: prompt },
   ];
   const recent = limit === null ? all : all.slice(-Math.max(1, limit));
@@ -193,14 +302,232 @@ export function conversationFileName(
     : `g${library.groupID}_${safeKey}.json`;
 }
 
-function serializeTurns(turns: Turn[]) {
-  return turns.map(({ role, content, display, source, translation }) => ({
-    role,
-    content,
-    ...(display === undefined ? {} : { display }),
-    ...(source === undefined ? {} : { source }),
-    ...(translation ? { translation: storedTranslation(translation) } : {}),
+const AGENT_STEP_STATUSES = new Set<AgentStepSummary["status"]>([
+  "running",
+  "done",
+  "error",
+]);
+const AGENT_STEP_APPROVALS = new Set<NonNullable<AgentStepSummary["approval"]>>(
+  ["approved", "rejected"],
+);
+
+function storedAgentSteps(
+  steps: AgentStepSummary[],
+): AgentStepSummary[] | undefined {
+  const cleaned = steps.slice(0, 24).map((step) => ({
+    id: clip(String(step.id || ""), 64),
+    tool: clip(String(step.tool || ""), 64),
+    argsSummary: clip(String(step.argsSummary || ""), 160),
+    status: AGENT_STEP_STATUSES.has(step.status) ? step.status : "done",
+    ...(typeof step.durationMs === "number" && Number.isFinite(step.durationMs)
+      ? { durationMs: Math.max(0, Math.round(step.durationMs)) }
+      : {}),
+    ...(step.resultSummary
+      ? { resultSummary: clip(String(step.resultSummary), 160) }
+      : {}),
+    ...(step.error ? { error: clip(String(step.error), 160) } : {}),
+    ...(step.write ? { write: true } : {}),
+    ...(step.approval && AGENT_STEP_APPROVALS.has(step.approval)
+      ? { approval: step.approval }
+      : {}),
   }));
+  return cleaned.length ? cleaned : undefined;
+}
+
+function readAgentSteps(value: unknown): AgentStepSummary[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const out: AgentStepSummary[] = [];
+  for (const entry of value.slice(0, 24)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const raw = entry as Record<string, unknown>;
+    if (typeof raw.tool !== "string" || !raw.tool) continue;
+    const status = AGENT_STEP_STATUSES.has(
+      raw.status as AgentStepSummary["status"],
+    )
+      ? (raw.status as AgentStepSummary["status"])
+      : "done";
+    const approval =
+      typeof raw.approval === "string" &&
+      AGENT_STEP_APPROVALS.has(
+        raw.approval as NonNullable<AgentStepSummary["approval"]>,
+      )
+        ? (raw.approval as NonNullable<AgentStepSummary["approval"]>)
+        : undefined;
+    out.push({
+      id: typeof raw.id === "string" ? clip(raw.id, 64) : `step-${out.length}`,
+      tool: clip(raw.tool, 64),
+      argsSummary:
+        typeof raw.argsSummary === "string" ? clip(raw.argsSummary, 160) : "",
+      status,
+      ...(typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs)
+        ? { durationMs: Math.max(0, Math.round(raw.durationMs)) }
+        : {}),
+      ...(typeof raw.resultSummary === "string" && raw.resultSummary
+        ? { resultSummary: clip(raw.resultSummary, 160) }
+        : {}),
+      ...(typeof raw.error === "string" && raw.error
+        ? { error: clip(raw.error, 160) }
+        : {}),
+      ...(raw.write === true ? { write: true } : {}),
+      ...(approval ? { approval } : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
+const SNAPSHOT_MODES = new Set<TurnContextSnapshot["mode"]>([
+  "agent",
+  "chat",
+  "translation",
+]);
+
+function nonNegInt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(0, Math.round(value))
+    : 0;
+}
+
+function cleanUsage(value: unknown): TokenUsage | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const raw = value as Record<string, unknown>;
+  const inputTokens = nonNegInt(raw.inputTokens);
+  const outputTokens = nonNegInt(raw.outputTokens);
+  if (inputTokens === 0 && outputTokens === 0) return undefined;
+  const cachedTokens = nonNegInt(raw.cachedTokens);
+  const reasoningTokens = nonNegInt(raw.reasoningTokens);
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cachedTokens > 0 ? { cachedTokens } : {}),
+    ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+  };
+}
+
+function cleanToolMetric(value: unknown): ToolCallMetric | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.tool !== "string" || !raw.tool) return undefined;
+  const approval =
+    typeof raw.approval === "string" &&
+    AGENT_STEP_APPROVALS.has(
+      raw.approval as NonNullable<AgentStepSummary["approval"]>,
+    )
+      ? (raw.approval as NonNullable<AgentStepSummary["approval"]>)
+      : undefined;
+  return {
+    id: typeof raw.id === "string" ? clip(raw.id, 64) : "",
+    tool: clip(raw.tool, 64),
+    argsTokens: nonNegInt(raw.argsTokens),
+    argsChars: nonNegInt(raw.argsChars),
+    resultTokens: nonNegInt(raw.resultTokens),
+    resultChars: nonNegInt(raw.resultChars),
+    ...(nonNegInt(raw.imageCount) > 0
+      ? { imageCount: nonNegInt(raw.imageCount) }
+      : {}),
+    ...(raw.truncated === true ? { truncated: true } : {}),
+    ...(raw.isError === true ? { isError: true } : {}),
+    ...(raw.write === true ? { write: true } : {}),
+    ...(approval ? { approval } : {}),
+  };
+}
+
+function cleanRounds(value: unknown): AgentRoundMetric[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const out: AgentRoundMetric[] = [];
+  for (const entry of value.slice(0, 24)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const raw = entry as Record<string, unknown>;
+    const toolCalls: ToolCallMetric[] = [];
+    if (Array.isArray(raw.toolCalls)) {
+      for (const tc of raw.toolCalls.slice(0, 24)) {
+        const cleaned = cleanToolMetric(tc);
+        if (cleaned) toolCalls.push(cleaned);
+      }
+    }
+    const usage = cleanUsage(raw.usage);
+    out.push({
+      round: Math.max(1, nonNegInt(raw.round) || out.length + 1),
+      estimatedInputTokens: nonNegInt(raw.estimatedInputTokens),
+      ...(usage ? { usage } : {}),
+      assistantTextTokens: nonNegInt(raw.assistantTextTokens),
+      reasoningTokens: nonNegInt(raw.reasoningTokens),
+      toolCalls,
+    });
+  }
+  return out.length ? out : undefined;
+}
+
+function cleanContextSnapshot(value: unknown): TurnContextSnapshot | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const raw = value as Record<string, unknown>;
+  const mode = SNAPSHOT_MODES.has(raw.mode as TurnContextSnapshot["mode"])
+    ? (raw.mode as TurnContextSnapshot["mode"])
+    : "chat";
+  const lastUsage = cleanUsage(raw.lastUsage);
+  const totalUsage = cleanUsage(raw.totalUsage);
+  const rounds = cleanRounds(raw.rounds);
+  return {
+    mode,
+    ...(typeof raw.model === "string" && raw.model
+      ? { model: clip(raw.model, 120) }
+      : {}),
+    ...(typeof raw.protocol === "string" && raw.protocol
+      ? { protocol: clip(raw.protocol, 40) }
+      : {}),
+    systemTokens: nonNegInt(raw.systemTokens),
+    toolsTokens: nonNegInt(raw.toolsTokens),
+    toolCount: nonNegInt(raw.toolCount),
+    historyTokens: nonNegInt(raw.historyTokens),
+    historyTurnsIncluded: nonNegInt(raw.historyTurnsIncluded),
+    historyTurnsTotal: nonNegInt(raw.historyTurnsTotal),
+    userTokens: nonNegInt(raw.userTokens),
+    userImages: nonNegInt(raw.userImages),
+    toolLoopTokens: nonNegInt(raw.toolLoopTokens),
+    assistantTokens: nonNegInt(raw.assistantTokens),
+    reasoningTokens: nonNegInt(raw.reasoningTokens),
+    peakInputTokens: nonNegInt(raw.peakInputTokens),
+    ...(lastUsage ? { lastUsage } : {}),
+    ...(totalUsage ? { totalUsage } : {}),
+    ...(rounds ? { rounds } : {}),
+  };
+}
+
+function serializeTurns(turns: Turn[]) {
+  return turns.map(
+    ({
+      role,
+      content,
+      display,
+      source,
+      translation,
+      agentSteps,
+      contextSnapshot,
+      turnContext,
+    }) => {
+      const storedSteps = agentSteps?.length
+        ? storedAgentSteps(agentSteps)
+        : undefined;
+      const storedContext = contextSnapshot
+        ? cleanContextSnapshot(contextSnapshot)
+        : undefined;
+      const storedTurnCtx = turnContext
+        ? sanitizeTurnContext(turnContext)
+        : undefined;
+      return {
+        role,
+        content,
+        ...(display === undefined ? {} : { display }),
+        ...(source === undefined ? {} : { source }),
+        ...(translation ? { translation: storedTranslation(translation) } : {}),
+        ...(storedSteps ? { agentSteps: storedSteps } : {}),
+        ...(storedContext ? { contextSnapshot: storedContext } : {}),
+        ...(storedTurnCtx ? { turnContext: storedTurnCtx } : {}),
+      };
+    },
+  );
 }
 
 function parseTurns(rawTurns: unknown[]): Turn[] {
@@ -217,6 +544,9 @@ function parseTurns(rawTurns: unknown[]): Turn[] {
     // because there is no trustworthy source. A bad field does not reject
     // the rest of the file.
     const translation = readTranslation(turn.translation);
+    const agentSteps = readAgentSteps(turn.agentSteps);
+    const contextSnapshot = cleanContextSnapshot(turn.contextSnapshot);
+    const turnContext = sanitizeTurnContext(turn.turnContext);
     return [
       {
         role: turn.role,
@@ -224,6 +554,9 @@ function parseTurns(rawTurns: unknown[]): Turn[] {
         ...(typeof turn.display === "string" ? { display: turn.display } : {}),
         ...(source ? { source } : {}),
         ...(translation ? { translation } : {}),
+        ...(agentSteps ? { agentSteps } : {}),
+        ...(contextSnapshot ? { contextSnapshot } : {}),
+        ...(turnContext ? { turnContext } : {}),
       },
     ];
   });
@@ -263,12 +596,211 @@ export type SessionRecord = {
   createdAt: string;
   updatedAt: string;
   turns: Turn[];
+  /** Optional pinned/related research context for unified global sessions. */
+  context?: SessionContextMeta;
 };
 export type SessionFile = {
   activeId: string;
   sessions: SessionRecord[];
   migrated?: boolean;
 };
+
+function sanitizeItemRefs(value: unknown): ScopeItemRef[] | undefined {
+  if (!Array.isArray(value) || !value.length) return undefined;
+  const out: ScopeItemRef[] = [];
+  const seen = new Set<string>();
+  for (const entry of value.slice(0, 30)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const raw = entry as Record<string, unknown>;
+    const itemKey =
+      typeof raw.itemKey === "string"
+        ? raw.itemKey.replace(/[^A-Za-z0-9]/g, "")
+        : "";
+    const libraryID = Number(raw.libraryID);
+    if (!itemKey || !Number.isInteger(libraryID) || libraryID <= 0) continue;
+    const dedupe = `${libraryID}/${itemKey}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    const title =
+      typeof raw.title === "string" && raw.title.trim()
+        ? clip(raw.title.trim(), 240)
+        : itemKey;
+    const authors =
+      typeof raw.authors === "string" && raw.authors.trim()
+        ? clip(raw.authors.trim(), 120)
+        : undefined;
+    const year =
+      typeof raw.year === "number" && Number.isInteger(raw.year)
+        ? raw.year
+        : undefined;
+    out.push({
+      itemKey,
+      libraryID,
+      title,
+      ...(authors ? { authors } : {}),
+      ...(year !== undefined ? { year } : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
+function sanitizePinnedCollection(
+  value: unknown,
+): PinnedCollectionRef | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const raw = value as Record<string, unknown>;
+  const collectionKey =
+    typeof raw.collectionKey === "string"
+      ? raw.collectionKey.replace(/[^A-Za-z0-9]/g, "")
+      : "";
+  const libraryID = Number(raw.libraryID);
+  if (!collectionKey || !Number.isInteger(libraryID) || libraryID <= 0)
+    return undefined;
+  const name =
+    typeof raw.name === "string" && raw.name.trim()
+      ? clip(raw.name.trim(), 160)
+      : collectionKey;
+  const itemCount =
+    typeof raw.itemCount === "number" &&
+    Number.isInteger(raw.itemCount) &&
+    raw.itemCount >= 0
+      ? raw.itemCount
+      : undefined;
+  return {
+    libraryID,
+    collectionKey,
+    name,
+    ...(itemCount !== undefined ? { itemCount } : {}),
+  };
+}
+
+function sanitizePinnedCollections(
+  arr: unknown,
+  legacySingle?: unknown,
+): PinnedCollectionRef[] | undefined {
+  const out: PinnedCollectionRef[] = [];
+  const seen = new Set<string>();
+  const add = (entry: unknown) => {
+    const clean = sanitizePinnedCollection(entry);
+    if (!clean) return;
+    const id = `${clean.libraryID}/${clean.collectionKey}`;
+    if (seen.has(id) || out.length >= 16) return;
+    seen.add(id);
+    out.push(clean);
+  };
+  if (Array.isArray(arr)) {
+    for (const entry of arr) add(entry);
+  }
+  if (legacySingle !== undefined) add(legacySingle);
+  return out.length ? out : undefined;
+}
+
+function sanitizePinnedLibrary(value: unknown): PinnedLibraryRef | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const raw = value as Record<string, unknown>;
+  const libraryID = Number(raw.libraryID);
+  if (!Number.isInteger(libraryID) || libraryID <= 0) return undefined;
+  const name =
+    typeof raw.name === "string" && raw.name.trim()
+      ? clip(raw.name.trim(), 160)
+      : "Library";
+  return { libraryID, name };
+}
+
+function sanitizePinnedLibraries(
+  arr: unknown,
+  legacySingle?: unknown,
+): PinnedLibraryRef[] | undefined {
+  const out: PinnedLibraryRef[] = [];
+  const seen = new Set<number>();
+  const add = (entry: unknown) => {
+    const clean = sanitizePinnedLibrary(entry);
+    if (!clean) return;
+    if (seen.has(clean.libraryID) || out.length >= 12) return;
+    seen.add(clean.libraryID);
+    out.push(clean);
+  };
+  if (Array.isArray(arr)) {
+    for (const entry of arr) add(entry);
+  }
+  if (legacySingle !== undefined) add(legacySingle);
+  return out.length ? out : undefined;
+}
+
+const TURN_CONTEXT_SCOPE_KINDS = new Set<TurnContextAnchor["scopeKind"]>([
+  "item",
+  "selection",
+  "collection",
+  "collections",
+  "library",
+  "libraries",
+  "none",
+]);
+
+function sanitizeTurnContext(value: unknown): TurnContextAnchor | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const raw = value as Record<string, unknown>;
+  const scopeKind = TURN_CONTEXT_SCOPE_KINDS.has(
+    raw.scopeKind as TurnContextAnchor["scopeKind"],
+  )
+    ? (raw.scopeKind as TurnContextAnchor["scopeKind"])
+    : "none";
+  let activeItem: (ScopeItemRef & { page?: number }) | undefined;
+  if (
+    raw.activeItem &&
+    typeof raw.activeItem === "object" &&
+    !Array.isArray(raw.activeItem)
+  ) {
+    const cleaned = sanitizeItemRefs([raw.activeItem])?.[0];
+    if (cleaned) {
+      const pageRaw = Number((raw.activeItem as Record<string, unknown>).page);
+      const page =
+        Number.isInteger(pageRaw) && pageRaw >= 1 ? pageRaw : undefined;
+      activeItem = { ...cleaned, ...(page !== undefined ? { page } : {}) };
+    }
+  }
+  const items = sanitizeItemRefs(raw.items)?.slice(0, 12);
+  const collections = sanitizePinnedCollections(raw.collections)?.slice(0, 8);
+  const libraries = sanitizePinnedLibraries(raw.libraries)?.slice(0, 6);
+  if (!activeItem && !items && !collections && !libraries) return undefined;
+  return {
+    scopeKind,
+    ...(activeItem ? { activeItem } : {}),
+    ...(items ? { items } : {}),
+    ...(collections ? { collections } : {}),
+    ...(libraries ? { libraries } : {}),
+  };
+}
+
+function sanitizeSessionContext(
+  value: unknown,
+): SessionContextMeta | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const raw = value as Record<string, unknown>;
+  const pinnedItems = sanitizeItemRefs(raw.pinnedItems);
+  const pinnedCollections = sanitizePinnedCollections(
+    raw.pinnedCollections,
+    raw.pinnedCollection,
+  );
+  const pinnedLibraries = sanitizePinnedLibraries(
+    raw.pinnedLibraries,
+    raw.pinnedLibrary,
+  );
+  const relatedItems = sanitizeItemRefs(raw.relatedItems);
+  if (!pinnedItems && !pinnedCollections && !pinnedLibraries && !relatedItems) {
+    return undefined;
+  }
+  return {
+    ...(pinnedItems ? { pinnedItems } : {}),
+    ...(pinnedCollections ? { pinnedCollections } : {}),
+    ...(pinnedLibraries ? { pinnedLibraries } : {}),
+    ...(relatedItems ? { relatedItems } : {}),
+  };
+}
 
 export function sessionTitle(turns: Turn[]) {
   const first = turns.find((turn) => turn.role === "user");
@@ -332,12 +864,14 @@ export function parseSessionFile(raw: string): SessionFile | undefined {
     const turns = parseTurns(entry.turns);
     if (turns.length !== entry.turns.length) return undefined;
     ids.add(entry.id);
+    const context = sanitizeSessionContext(entry.context);
     sessions.push({
       id: entry.id,
       title: entry.title.slice(0, 120),
       createdAt: date(entry.createdAt),
       updatedAt: date(entry.updatedAt),
       turns,
+      ...(context ? { context } : {}),
     });
   }
   return {
@@ -352,14 +886,18 @@ export function serializeSessionFile(label: string, data: SessionFile) {
       version: 2,
       label,
       activeId: data.activeId,
-      sessions: data.sessions.map((session) => ({
-        id: session.id,
-        title: session.title,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-        // Share the existing rule: reasoning and runtime state never reach disk.
-        turns: serializeTurns(session.turns),
-      })),
+      sessions: data.sessions.map((session) => {
+        const context = sanitizeSessionContext(session.context);
+        return {
+          id: session.id,
+          title: session.title,
+          createdAt: session.createdAt,
+          updatedAt: session.updatedAt,
+          // Share the existing rule: reasoning and runtime state never reach disk.
+          turns: serializeTurns(session.turns),
+          ...(context ? { context } : {}),
+        };
+      }),
     },
     null,
     1,

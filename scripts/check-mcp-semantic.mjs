@@ -420,6 +420,108 @@ assert.equal((await listTools()).length, 4);
   );
 }
 
+// 7. C03 + D02 regressions: cold concurrency lock, equal-length fulltext hash,
+//    stale markdown fallback, and multi-batch cursor prioritization
+{
+  let releaseRead;
+  let readGateCount = 0;
+  let fulltextVersion = "Alpha fan duct acoustic mode 001";
+  let mdFresh = false;
+  const raceStore = new semanticStoreMod.SemanticStore({
+    readConfig: () => ({
+      embed: {
+        enabled: true,
+        model: "race-model",
+        url: "https://api.example.com/v1/embeddings",
+        batchSize: 8,
+      },
+      keys: { api: "k", embed: "k" },
+    }),
+    embedTexts: async (_cfg, texts) => texts.map(fakeEmbed),
+    readBodyForContext: async (pdf) =>
+      pdf.key === "PDF1"
+        ? {
+            markdown: "Stale markdown body",
+            meta: { bodySha1: "old" },
+            fresh: mdFresh,
+          }
+        : undefined,
+    getBodyCacheTag: async () => "tag1",
+    readZoteroFulltextCache: async (pdf) =>
+      pdf.key === "PDF1" || pdf.key === "PDF2" ? fulltextVersion : "",
+    readBucketFiles: async () => {
+      readGateCount++;
+      if (readGateCount === 1) {
+        await new Promise((r) => {
+          releaseRead = r;
+        });
+      }
+      return {};
+    },
+    writeBucketFiles: async () => {},
+    removeBucketFiles: async () => {},
+  });
+
+  // Cold concurrent indexItems: second call must fail synchronously before ensureBucket
+  const p1 = raceStore.indexItems({ items: [byKey.get("1/P_AERO1")] });
+  await assert.rejects(
+    () => raceStore.indexItems({ items: [byKey.get("1/P_AERO2")] }),
+    /already running/i,
+  );
+  // clear() during indexing must also fail
+  await assert.rejects(() => raceStore.clear(), /while indexing/i);
+  releaseRead?.();
+  const r1 = await p1;
+  assert.equal(r1.indexed, 1);
+
+  // D02: stale prepared markdown (fresh: false) fell back to zotero-fulltext!
+  const stStale = await raceStore.getStatus();
+  assert.equal(stStale.sourceBreakdown["zotero-fulltext"], 1);
+  assert.equal(stStale.sourceBreakdown["glossa-markdown"], 0);
+
+  // D02: equal-length fulltext modification MUST invalidate fingerprint & re-index!
+  const beforeSameLen = "Alpha fan duct acoustic mode 001";
+  const afterSameLen = "Omega solar cell tandem test 999";
+  assert.equal(beforeSameLen.length, afterSameLen.length);
+  fulltextVersion = afterSameLen;
+  const r2 = await raceStore.indexItems({ items: [byKey.get("1/P_AERO1")] });
+  assert.equal(
+    r2.indexed,
+    1,
+    "Equal-length Zotero fulltext edit must invalidate fingerprint via content hash",
+  );
+
+  // D02: batched semantic_index without itemKeys prioritizes unindexed items across calls
+  const batchTools = toolsSemanticMod.createSemanticTools(raceStore);
+  const batchRouter = mcpProtocol.createMcpRouter({
+    serverVersion: "0.3.1",
+    getPermissions: () => ({
+      ...mcpProtocol.DEFAULT_MCP_PERMISSIONS,
+      semanticEnabled: true,
+      writeEnabled: true,
+      glossa: true,
+    }),
+  });
+  batchRouter.registerTools(batchTools);
+  const bCall = async (args) => {
+    const res = await batchRouter.handlePost(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "semantic_index", arguments: args },
+      }),
+    );
+    return JSON.parse(JSON.parse(res.body).result.content[0].text);
+  };
+  const b1 = await bCall({ action: "index", maxItems: 1 });
+  assert.equal(b1.data.indexed, 1);
+  assert.equal(b1.data.totalIndexedItems, 2);
+  const b2 = await bCall({ action: "index", maxItems: 1 });
+  assert.equal(b2.data.indexed, 1);
+  assert.equal(b2.data.totalIndexedItems, 3);
+}
+
 console.log(
   "MCP semantic search: Int8 quantization, GLSV binary codec, model-space isolation, incremental indexing, and all 4 Phase 4 tools verified",
 );

@@ -33,6 +33,7 @@ import {
   unregisterReaderOverlay,
 } from "./modules/readerOverlay";
 import { registerSidebar, unregisterSidebar } from "./modules/sidebar";
+import { workspace } from "./modules/workspace";
 
 async function onStartup() {
   await Promise.all([
@@ -51,6 +52,7 @@ async function onStartup() {
   conversations.init();
   initChatViews();
   chat.init();
+  workspace.init();
   registerSidebar();
   registerSelectionPopup();
   registerReaderOverlay();
@@ -99,9 +101,19 @@ async function onMainWindowLoad(win: _ZoteroTypes.MainWindow) {
   } catch (error) {
     ztoolkit.log("[Glossa] markdown UI registration failed", error);
   }
+  try {
+    workspace.register(win);
+  } catch (error) {
+    ztoolkit.log("[Glossa] workspace registration failed", error);
+  }
 }
 
 async function onMainWindowUnload(win: Window) {
+  try {
+    workspace.unregister(win);
+  } catch (error) {
+    ztoolkit.log("[Glossa] workspace unregister failed", error);
+  }
   try {
     unregisterMarkdownUI(win);
   } catch (error) {
@@ -117,6 +129,7 @@ function onShutdown() {
   } catch (error) {
     ztoolkit.log("[Glossa] MCP server dispose failed", error);
   }
+  workspace.dispose();
   chat.dispose();
   try {
     disposeMarkdownUI();

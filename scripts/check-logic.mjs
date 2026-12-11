@@ -36,8 +36,13 @@ const {
   parseFinalBody,
   parseModelList,
 } = await load("src/utils/protocol.ts");
-const { DEFAULT_CONFIG, configEquals, normalizeConfig, parseProfiles } =
-  await load("src/utils/config.ts");
+const {
+  DEFAULT_CONFIG,
+  configEquals,
+  normalizeConfig,
+  parseProfiles,
+  resolveProviderUrlForProtocol,
+} = await load("src/utils/config.ts");
 const {
   buildHistory,
   conversationFileName,
@@ -206,8 +211,29 @@ assert(
   "detectProtocol",
   detectProtocol("https://a/v1/responses") === "openai-responses" &&
     detectProtocol("https://a/v1/messages/") === "anthropic-messages" &&
+    detectProtocol("https://api.deepseek.com/anthropic") ===
+      "anthropic-messages" &&
     detectProtocol("https://a/chat/completions?x=1") === "openai-chat" &&
     detectProtocol("https://a") === undefined,
+);
+assert(
+  "resolveProviderUrlForProtocol",
+  resolveProviderUrlForProtocol(
+    "https://api.deepseek.com",
+    "anthropic-messages",
+  )?.url === "https://api.deepseek.com/anthropic" &&
+    resolveProviderUrlForProtocol(
+      "https://api.deepseek.com/anthropic",
+      "openai-chat",
+    )?.url === "https://api.deepseek.com" &&
+    resolveProviderUrlForProtocol(
+      "https://open.bigmodel.cn/api/paas/v4",
+      "anthropic-messages",
+    )?.url === "https://open.bigmodel.cn/api/anthropic" &&
+    resolveProviderUrlForProtocol(
+      "https://my-custom-relay.example.com",
+      "anthropic-messages",
+    ) === undefined,
 );
 assert(
   "looksLikeFullUrl",

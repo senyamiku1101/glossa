@@ -29,6 +29,8 @@ import {
   type McpContentBlock,
   type McpToolDef,
 } from "../../utils/mcpProtocol";
+import { searchPaperBody, sliceRawPdfText } from "../../utils/bodySearch";
+import { getPDFPlainText } from "../pdf";
 import { conversationsDir, io, paths } from "../../utils/paths";
 import { board, type BoardAddInput } from "../board";
 import { conversations } from "../conversations";
@@ -72,6 +74,8 @@ export type GlossaToolDeps = {
   readBodyForContext: typeof readBodyForContext;
   readPreparedLayout: typeof readPreparedLayout;
   readPreparedAsset: typeof readPreparedAsset;
+  readZoteroFulltextCache: (attachment: Zotero.Item) => Promise<string>;
+  getPDFPlainText: typeof getPDFPlainText;
   getQueueStates: typeof getQueueStates;
   isQueueBusy: typeof isQueueBusy;
   enqueueItems: typeof enqueueQueueItems;
@@ -278,12 +282,29 @@ async function defaultListConversationFiles(): Promise<
   return out;
 }
 
+async function defaultReadZoteroFulltextCache(
+  attachment: Zotero.Item,
+): Promise<string> {
+  try {
+    const file = (Zotero.Fulltext as any)?.getItemCacheFile?.(attachment);
+    if (!file) return "";
+    const path = typeof file === "string" ? file : file.path;
+    if (!path) return "";
+    if (!(await io().exists(path))) return "";
+    return String((await io().readUTF8(path)) || "");
+  } catch {
+    return "";
+  }
+}
+
 function defaultDeps(): GlossaToolDeps {
   return {
     findPreparedBody,
     readBodyForContext,
     readPreparedLayout,
     readPreparedAsset,
+    readZoteroFulltextCache: defaultReadZoteroFulltextCache,
+    getPDFPlainText,
     getQueueStates,
     isQueueBusy,
     enqueueItems: enqueueQueueItems,
@@ -429,7 +450,7 @@ export function createGlossaTools(
   const bodyGet: McpToolDef = {
     name: "body_get",
     description:
-      "Read a paper's Glossa prepared Markdown body (PaddleOCR/MinerU) with quality metadata, extracted heading outline, and optional 1-based page slicing. Set includeMarkdown=false to inspect metadata and section outline cheaply first.",
+      "Read a paper's Glossa prepared Markdown body (PaddleOCR/MinerU) with quality metadata, extracted heading outline, and optional 1-based page slicing or tail reading (useful for References). Automatically falls back to raw Zotero PDF text when Markdown is not yet prepared. Set includeMarkdown=false to inspect metadata and section outline cheaply first.",
     annotations: READ_ONLY,
     inputSchema: {
       type: "object",
@@ -445,6 +466,11 @@ export function createGlossaTools(
         libraryID: { type: "integer", minimum: 1 },
         pageStart: { type: "integer", minimum: 1 },
         pageEnd: { type: "integer", minimum: 1 },
+        tail: {
+          type: "boolean",
+          description:
+            "Read the trailing pages/portion of the document (e.g. References section) when pageStart/pageEnd are omitted (default: false).",
+        },
         includeOutline: {
           type: "boolean",
           description:
@@ -483,24 +509,83 @@ export function createGlossaTools(
           "pageStart cannot exceed pageEnd.",
         );
       }
+      const tail = optBool(args, "tail", false);
       const includeOutline = optBool(args, "includeOutline", true);
       const includeMarkdown = optBool(args, "includeMarkdown", true);
       const maxChars = optInt(args, "maxChars", 60_000, 200, 300_000);
 
       const body = await deps.readBodyForContext(pdf);
       if (!body || !body.markdown.trim()) {
-        throw new McpToolError(
-          "NOT_FOUND",
-          `No prepared Glossa Markdown body found for PDF "${pdf.key}".`,
-          "Convert the PDF in Zotero (or via body_convert when write.glossa is enabled), or use item_content for raw PDF fallback.",
-        );
+        let rawText: string;
+        try {
+          rawText = (await deps.readZoteroFulltextCache(pdf)).trim();
+          if (!rawText) {
+            rawText = (await deps.getPDFPlainText(pdf)).trim();
+          }
+        } catch {
+          rawText = "";
+        }
+        if (!rawText) {
+          throw new McpToolError(
+            "NOT_FOUND",
+            `No prepared Glossa Markdown body found for PDF "${pdf.key}".`,
+            "Convert the PDF in Zotero (or via body_convert when write.glossa is enabled), or use item_content for raw PDF fallback.",
+          );
+        }
+        const rawSliced = sliceRawPdfText(rawText, {
+          pageStart,
+          pageEnd,
+          tail: tail && pageStart === undefined && pageEnd === undefined,
+          maxChars,
+        });
+        const bounded = includeMarkdown
+          ? truncateText(rawSliced.text, maxChars)
+          : undefined;
+        return jsonToolResult({
+          itemKey: item.key,
+          pdfKey: pdf.key,
+          title: safeField(item, "title"),
+          filename: (pdf as any).attachmentFilename || safeField(pdf, "title"),
+          source: "zotero-pdf",
+          meta: {
+            parser: "zotero-pdf-fallback",
+            status: "not-converted",
+            pageCount: rawSliced.pageCount,
+          },
+          ...(rawSliced.returnedPages
+            ? { returnedPages: rawSliced.returnedPages }
+            : {}),
+          ...(bounded
+            ? {
+                markdown: bounded.text,
+                truncated: bounded.truncated,
+                originalLength: bounded.originalLength,
+                returnedLength: bounded.returnedLength,
+              }
+            : {}),
+        });
       }
       const ref = await deps.findPreparedBody(pdf).catch(() => undefined);
       const outline = includeOutline
         ? extractMarkdownOutline(body.markdown)
         : undefined;
 
-      const sliced = sliceMarkdownByPages(body.markdown, pageStart, pageEnd);
+      let effectiveStart = pageStart;
+      let effectiveEnd = pageEnd;
+      if (tail && effectiveStart === undefined && effectiveEnd === undefined) {
+        const totalPages =
+          body.meta.pageCount || sliceMarkdownByPages(body.markdown).pageCount;
+        if (totalPages > 0) {
+          effectiveStart = Math.max(1, totalPages - 4);
+          effectiveEnd = totalPages;
+        }
+      }
+
+      const sliced = sliceMarkdownByPages(
+        body.markdown,
+        effectiveStart,
+        effectiveEnd,
+      );
       const bounded = includeMarkdown
         ? truncateText(sliced.text, maxChars)
         : undefined;
@@ -513,6 +598,7 @@ export function createGlossaTools(
           : {}),
         title: safeField(item, "title"),
         filename: (pdf as any).attachmentFilename || safeField(pdf, "title"),
+        source: "glossa-markdown",
         meta: {
           parser: body.meta.parser,
           ...(body.meta.modelVersion
@@ -538,6 +624,167 @@ export function createGlossaTools(
               returnedLength: bounded.returnedLength,
             }
           : {}),
+      });
+    },
+  };
+
+  // =========================================================================
+  // 1b. body_search (read-only intra-paper search with page & heading anchors)
+  // =========================================================================
+
+  const bodySearch: McpToolDef = {
+    name: "body_search",
+    description:
+      "Search inside a single paper's full text (prefers Glossa prepared Markdown, falls back to Zotero PDF text) and return all relevant occurrences annotated with 1-based page numbers, enclosing section headings, and context snippets. Ideal for tracing every discussion of a concept, variable, method, or figure across the paper.",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      properties: {
+        itemKey: {
+          type: "string",
+          description: "Regular item or PDF attachment key.",
+        },
+        attachmentKey: {
+          type: "string",
+          description: "Optional explicit PDF attachment key.",
+        },
+        libraryID: { type: "integer", minimum: 1 },
+        query: {
+          type: "string",
+          description: "Search phrase or regex pattern.",
+        },
+        queries: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional list of multiple terms/aliases to match (combined with query if both given).",
+        },
+        mode: {
+          type: "string",
+          enum: ["any", "all"],
+          description:
+            '"any" matches any term (default); "all" requires all terms in the same paragraph.',
+        },
+        regex: {
+          type: "boolean",
+          description: "Treat queries as regular expressions (default: false).",
+        },
+        caseSensitive: { type: "boolean" },
+        pageStart: { type: "integer", minimum: 1 },
+        pageEnd: { type: "integer", minimum: 1 },
+        contextChars: {
+          type: "integer",
+          minimum: 60,
+          maximum: 1200,
+          description: "Context window characters per hit (default: 280).",
+        },
+        maxMatches: {
+          type: "integer",
+          minimum: 1,
+          maximum: 60,
+          description: "Maximum hits returned (default: 25, max: 60).",
+        },
+      },
+      additionalProperties: false,
+    },
+    async handler(args) {
+      const libraryID = resolveLibraryID(args);
+      const { item, pdf } = await resolveTargetPdf(
+        libraryID,
+        optString(args, "itemKey"),
+        optString(args, "attachmentKey"),
+      );
+      const single = optString(args, "query");
+      const multi = optStringArray(args, "queries") || [];
+      const queries = [...(single ? [single] : []), ...multi];
+      if (queries.length === 0) {
+        throw new McpToolError(
+          "INVALID_PARAMS",
+          'Provide "query" or a non-empty "queries" array.',
+        );
+      }
+      const mode = (optString(args, "mode") || "any") as "any" | "all";
+      if (mode !== "any" && mode !== "all") {
+        throw new McpToolError(
+          "INVALID_PARAMS",
+          'mode must be "any" or "all".',
+        );
+      }
+      const regex = optBool(args, "regex", false);
+      const caseSensitive = optBool(args, "caseSensitive", false);
+      const pageStart =
+        args["pageStart"] !== undefined
+          ? optInt(args, "pageStart", 1, 1, 10_000)
+          : undefined;
+      const pageEnd =
+        args["pageEnd"] !== undefined
+          ? optInt(args, "pageEnd", 1, 1, 10_000)
+          : undefined;
+      if (
+        pageStart !== undefined &&
+        pageEnd !== undefined &&
+        pageStart > pageEnd
+      ) {
+        throw new McpToolError(
+          "INVALID_PARAMS",
+          "pageStart cannot exceed pageEnd.",
+        );
+      }
+      const contextChars = optInt(args, "contextChars", 280, 60, 1200);
+      const maxMatches = optInt(args, "maxMatches", 25, 1, 60);
+
+      let source: "glossa-markdown" | "zotero-pdf" = "glossa-markdown";
+      let fullText: string;
+      const body = await deps.readBodyForContext(pdf);
+      if (body && body.fresh !== false && body.markdown.trim()) {
+        fullText = body.markdown;
+      } else {
+        source = "zotero-pdf";
+        try {
+          fullText = (await deps.readZoteroFulltextCache(pdf)).trim();
+          if (!fullText) {
+            fullText = (await deps.getPDFPlainText(pdf)).trim();
+          }
+        } catch {
+          fullText = "";
+        }
+      }
+
+      if (!fullText) {
+        throw new McpToolError(
+          "NOT_FOUND",
+          `No searchable text found for PDF "${pdf.key}".`,
+          "Convert the PDF to Markdown or ensure Zotero has indexed its text.",
+        );
+      }
+
+      let result;
+      try {
+        result = searchPaperBody(fullText, {
+          queries,
+          mode,
+          regex,
+          caseSensitive,
+          pageStart,
+          pageEnd,
+          contextChars,
+          maxMatches,
+        });
+      } catch (error) {
+        throw new McpToolError(
+          "INVALID_PARAMS",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+
+      return jsonToolResult({
+        itemKey: item.key,
+        pdfKey: pdf.key,
+        title: safeField(item, "title"),
+        source,
+        queries,
+        mode,
+        ...result,
       });
     },
   };
@@ -725,8 +972,15 @@ export function createGlossaTools(
             skippedImages++;
             imageSkippedReason = `maxImages limit (${maxImages}) reached`;
           } else {
-            const asset = await deps.readPreparedAsset(layout, assetPath);
-            if (!asset || !asset.bytes.byteLength) {
+            const asset = await deps.readPreparedAsset(
+              layout,
+              assetPath,
+              maxImageBytes,
+            );
+            if (asset?.oversizedBytes !== undefined) {
+              skippedImages++;
+              imageSkippedReason = `asset exceeds maxImageBytes (${asset.oversizedBytes} > ${maxImageBytes})`;
+            } else if (!asset || !asset.bytes.byteLength) {
               skippedImages++;
               imageSkippedReason = "asset file not found";
             } else if (asset.bytes.byteLength > maxImageBytes) {
@@ -1663,6 +1917,7 @@ export function createGlossaTools(
 
   return [
     bodyGet,
+    bodySearch,
     bodyBlocks,
     bodyTasks,
     bodyConvert,

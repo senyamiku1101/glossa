@@ -1,4 +1,4 @@
-/* global console, URL */
+/* global console, URL, setTimeout */
 // Run the shipped store and runner with in-memory Zotero services.
 // No user profile, files, or API requests are touched.
 import assert from "node:assert/strict";
@@ -27,6 +27,8 @@ async function load(path, imports = {}, globals = {}) {
   return module.exports;
 }
 const history = await load("src/utils/history.ts");
+const agentLoop = await load("src/utils/agentLoop.ts");
+const contextMetrics = await load("src/utils/contextMetrics.ts");
 const { splitTranslationSource } = await load("src/utils/translation.ts");
 const disk = new Map();
 let serial = 0;
@@ -56,6 +58,7 @@ const globals = {
   },
   ztoolkit: { log() {} },
 };
+const workspaceScope = await load("src/utils/workspaceScope.ts");
 const { ConversationStore } = await load(
   "src/modules/conversations.ts",
   {
@@ -66,6 +69,7 @@ const { ConversationStore } = await load(
       paths: () => ({ join: (...parts) => parts.join("/") }),
     },
     "../utils/history": history,
+    "../utils/workspaceScope": workspaceScope,
   },
   globals,
 );
@@ -291,9 +295,20 @@ const buildGate = new Promise((resolve) => {
 let receivedMessages;
 const { runner } = await load("src/modules/runner.ts", {
   "../utils/locale": { getString: (key) => key },
+  "../utils/agentLoop": agentLoop,
   "../utils/config": { DEFAULT_SYSTEM_PROMPT: "System" },
+  "../utils/contextMetrics": contextMetrics,
   "../utils/history": history,
   "../utils/translation": { splitTranslationSource },
+  "./agent/runner": {
+    runAgentTurn: async () => ({
+      text: "",
+      reasoning: "",
+      steps: [],
+      aborted: false,
+      incomplete: "",
+    }),
+  },
   "./translation": { withGlossary: (prompt) => prompt },
   "./glossary": { glossary: { snapshot: async () => ({ match: () => [] }) } },
   "./conversations": { conversations: runStore },
@@ -302,6 +317,10 @@ const { runner } = await load("src/modules/runner.ts", {
       chatNumber: { enabled: false },
       systemPrompt: "",
     }),
+    resolveAgentConfig: () => ({
+      config: { chatNumber: { enabled: false }, systemPrompt: "" },
+    }),
+    readAgentMaxSteps: () => 10,
   },
   "./llm": {
     streamChat: async (_config, messages, delta) => {
@@ -378,9 +397,20 @@ const successfulSources = [];
 let attempts = 0;
 const { runner: translationRunner } = await load("src/modules/runner.ts", {
   "../utils/locale": { getString: (key) => key },
+  "../utils/agentLoop": agentLoop,
   "../utils/config": { DEFAULT_SYSTEM_PROMPT: "System" },
+  "../utils/contextMetrics": contextMetrics,
   "../utils/history": history,
   "../utils/translation": { splitTranslationSource },
+  "./agent/runner": {
+    runAgentTurn: async () => ({
+      text: "",
+      reasoning: "",
+      steps: [],
+      aborted: false,
+      incomplete: "",
+    }),
+  },
   "./translation": { withGlossary: (prompt) => prompt },
   "./glossary": { glossary: { snapshot: async () => ({ match: () => [] }) } },
   "./conversations": { conversations: translationStore },
@@ -389,6 +419,10 @@ const { runner: translationRunner } = await load("src/modules/runner.ts", {
       chatNumber: { enabled: false },
       systemPrompt: "",
     }),
+    resolveAgentConfig: () => ({
+      config: { chatNumber: { enabled: false }, systemPrompt: "" },
+    }),
+    readAgentMaxSteps: () => 10,
   },
   "./llm": {
     streamChat: async (_config, messages, delta) => {
@@ -440,9 +474,20 @@ const failureStore = new ConversationStore();
 await failureStore.ensureLoaded("1/NO_MARKER");
 const { runner: failureRunner } = await load("src/modules/runner.ts", {
   "../utils/locale": { getString: (key) => key },
+  "../utils/agentLoop": agentLoop,
   "../utils/config": { DEFAULT_SYSTEM_PROMPT: "System" },
+  "../utils/contextMetrics": contextMetrics,
   "../utils/history": history,
   "../utils/translation": { splitTranslationSource },
+  "./agent/runner": {
+    runAgentTurn: async () => ({
+      text: "",
+      reasoning: "",
+      steps: [],
+      aborted: false,
+      incomplete: "",
+    }),
+  },
   "./translation": { withGlossary: (prompt) => prompt },
   "./glossary": { glossary: { snapshot: async () => ({ match: () => [] }) } },
   "./conversations": { conversations: failureStore },
@@ -451,6 +496,10 @@ const { runner: failureRunner } = await load("src/modules/runner.ts", {
       chatNumber: { enabled: false },
       systemPrompt: "",
     }),
+    resolveAgentConfig: () => ({
+      config: { chatNumber: { enabled: false }, systemPrompt: "" },
+    }),
+    readAgentMaxSteps: () => 10,
   },
   "./llm": {
     streamChat: async () => ({
@@ -608,6 +657,146 @@ assert.equal(root.listeners.size, 0);
 assert.equal(root.style.height, undefined);
 assert.equal(disconnected, true);
 viewport.activate();
+
+// ---- B01, B03, B04, A03 regressions on ConversationStore & Runner ----
+{
+  const events = [];
+  const coalStore = new ConversationStore();
+  coalStore.subscribe((ev) => events.push(ev));
+  await coalStore.ensureLoaded("1/COAL");
+
+  // B01: createSession does NOT reuse an empty session that has pinned context or custom title
+  const firstId = coalStore.active("1/COAL").id;
+  coalStore.updateSessionContext("1/COAL", firstId, () => ({
+    pinnedItems: [{ libraryID: 1, itemKey: "P1", title: "Pinned" }],
+  }));
+  const second = coalStore.createSession("1/COAL");
+  assert.notEqual(
+    second.id,
+    firstId,
+    "createSession must not reuse an empty session that already has pinned scope",
+  );
+
+  // B04: pending step/context/approval updates emit `kind: "pending"` with `sessionId`
+  events.length = 0;
+  coalStore.startPending("1/COAL", second.id, "Q");
+  coalStore.updatePendingSteps("1/COAL", second.id, [
+    { id: "s1", tool: "body_get", argsSummary: "p.1", status: "running" },
+  ]);
+  coalStore.setPendingApproval("1/COAL", second.id, {
+    batchId: "b-1",
+    items: [],
+  });
+  const pendingEvs = events.filter((e) => e.kind === "pending");
+  assert.equal(pendingEvs.length, 2);
+  assert.equal(pendingEvs[0].sessionId, second.id);
+  coalStore.failPending("1/COAL", second.id, "done");
+
+  // B03: coalesced save collapses bursts of mutations while one write is in flight
+  await flush(coalStore);
+  let writeCount = 0;
+  let releaseFirstWrite;
+  let markFirstWriteStarted;
+  const firstWriteStarted = new Promise((r) => {
+    markFirstWriteStarted = r;
+  });
+  const origWrite = io.writeUTF8;
+  io.writeUTF8 = async (path, text) => {
+    writeCount++;
+    if (writeCount === 1) {
+      markFirstWriteStarted?.();
+      await new Promise((r) => {
+        releaseFirstWrite = r;
+      });
+    }
+    return origWrite(path, text);
+  };
+  coalStore.renameSession("1/COAL", second.id, "Name 1");
+  await firstWriteStarted;
+  coalStore.renameSession("1/COAL", second.id, "Name 2");
+  coalStore.renameSession("1/COAL", second.id, "Name 3");
+  coalStore.renameSession("1/COAL", second.id, "Final Name");
+  releaseFirstWrite?.();
+  await flush(coalStore);
+  io.writeUTF8 = origWrite;
+  assert.equal(
+    writeCount,
+    2,
+    "Rapid burst during an in-flight write must coalesce into 1 follow-up write",
+  );
+  assert.equal(coalStore.active("1/COAL").title, "Final Name");
+
+  // B03: retryStorage recovers cleanly from a transient write failure
+  failWrites = true;
+  coalStore.renameSession("1/COAL", second.id, "Will Fail Once");
+  await flush(coalStore);
+  assert.equal(coalStore.get("1/COAL").storageError, true);
+  failWrites = false;
+  coalStore.retryStorage("1/COAL");
+  await flush(coalStore);
+  assert.equal(coalStore.get("1/COAL").storageError, false);
+
+  // A03: Runner.submitApproval rejects mismatched batchId and resolves matching batchId
+  let approvalDecision;
+  const batchRunnerStore = new ConversationStore();
+  await batchRunnerStore.ensureLoaded("1/BATCH");
+  const { runner: batchRunner } = await load("src/modules/runner.ts", {
+    "../utils/locale": { getString: (key) => key },
+    "../utils/agentLoop": agentLoop,
+    "../utils/config": { DEFAULT_SYSTEM_PROMPT: "System" },
+    "../utils/contextMetrics": contextMetrics,
+    "../utils/history": history,
+    "../utils/translation": { splitTranslationSource },
+    "./agent/runner": {
+      runAgentTurn: async (opts) => {
+        approvalDecision = await opts.requestApproval({
+          batchId: "batch-live-42",
+          items: [],
+        });
+        return {
+          text: "OK",
+          reasoning: "",
+          steps: [],
+          aborted: false,
+          incomplete: "",
+        };
+      },
+    },
+    "./translation": { withGlossary: (prompt) => prompt },
+    "./glossary": { glossary: { snapshot: async () => ({ match: () => [] }) } },
+    "./conversations": { conversations: batchRunnerStore },
+    "./settings": {
+      readActiveConfig: () => ({
+        chatNumber: { enabled: false },
+        systemPrompt: "",
+      }),
+      resolveAgentConfig: () => ({
+        config: { chatNumber: { enabled: false }, systemPrompt: "" },
+      }),
+      readAgentMaxSteps: () => 10,
+    },
+    "./llm": {
+      streamChat: async () => ({ text: "OK", reasoning: "" }),
+    },
+  });
+  const askP = batchRunner.ask({
+    target: { key: "1/BATCH", label: "Batch" },
+    display: "Write",
+    agent: true,
+    build: async () => ({ prompt: "Write", compact: "Write" }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  // Wrong batchId must be ignored
+  batchRunner.submitApproval(["wrong"], "batch-stale-01");
+  assert.equal(approvalDecision, undefined);
+  // Matching batchId resolves
+  batchRunner.submitApproval(["ok-1"], "batch-live-42");
+  await askP;
+  assert.deepEqual(JSON.parse(JSON.stringify(approvalDecision)), {
+    cancelled: false,
+    approvedIds: ["ok-1"],
+  });
+}
 assert.equal(details.classList.contains("glossa-workspace-active"), false);
 console.log(
   "Sidebar activation, keyboard navigation, resize, and cleanup passed",

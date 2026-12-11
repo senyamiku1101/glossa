@@ -1,5 +1,6 @@
 import { getPref, setPref } from "../utils/prefs";
 import { getSecret, setSecret } from "../utils/secrets";
+import type { AgentWritePolicy } from "../utils/agentApproval";
 import {
   configEquals,
   normalizeConfig,
@@ -55,6 +56,41 @@ export function readKeys(): Keys {
  */
 export function readActiveConfig(): ResolvedConfig {
   return { ...readConfig(), keys: readKeys() };
+}
+
+/**
+ * Resolve the model configuration for Glossa's built-in Agent.
+ * Uses the user's chosen `agent.profile` when it still exists; otherwise falls
+ * back smoothly to the active chat configuration.
+ */
+export function resolveAgentConfig(): {
+  config: ResolvedConfig;
+  profileName?: string;
+  missingProfileId?: string;
+} {
+  const chosenId = String(getPref("agent.profile") || "").trim();
+  if (chosenId) {
+    const profile = getProfiles().find((p) => p.id === chosenId);
+    if (profile) {
+      return { config: resolveProfile(profile), profileName: profile.name };
+    }
+    return { config: readActiveConfig(), missingProfileId: chosenId };
+  }
+  return { config: readActiveConfig() };
+}
+
+export function readAgentMaxSteps(): number {
+  const raw = Number(getPref("agent.maxSteps"));
+  if (!Number.isFinite(raw)) return 10;
+  return Math.min(20, Math.max(4, Math.round(raw)));
+}
+
+export function readAgentWritePolicy(): AgentWritePolicy {
+  const rawEnabled = getPref("agent.write.enabled");
+  const enabled = rawEnabled === undefined ? true : Boolean(rawEnabled);
+  const allowDestructive =
+    enabled && getPref("agent.write.allowDestructive") === true;
+  return { enabled, allowDestructive };
 }
 
 export async function writeConfig(config: ChatConfig, keys?: Keys) {

@@ -1058,10 +1058,11 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
       detail: String(error),
     };
   }
-  const cancelledDuringRun = Boolean(running?.cancelled);
-  running = undefined;
+  const isCancelledNow = () =>
+    Boolean(running?.key === key && running.cancelled) ||
+    states.get(key)?.status === "cancelled";
 
-  if (cancelledDuringRun || states.get(key)?.status === "cancelled") {
+  if (isCancelledNow()) {
     patchState(key, {
       status: "cancelled",
       reason: "cancelled",
@@ -1090,11 +1091,30 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
     log("cache write failed", error);
   }
 
+  if (isCancelledNow()) {
+    patchState(key, {
+      status: "cancelled",
+      reason: "cancelled",
+      progress: undefined,
+    });
+    return;
+  }
+
   const result = await writeHostedBody(pdf, body, {
     status,
     configVersion,
     force: options.force,
   });
+
+  if (isCancelledNow()) {
+    // Task was cancelled or deleted while the hosted write was committing.
+    patchState(key, {
+      status: "cancelled",
+      reason: "cancelled",
+      progress: undefined,
+    });
+    return;
+  }
 
   if (!result.ok) {
     if (result.reason === "user-modified-body") {

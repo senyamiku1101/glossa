@@ -17,6 +17,10 @@ export type ContextItem = {
   image?: PromptImage;
   /** Optional short scope tag such as "整段". */
   label?: string;
+  /** Optional source paper key (`<libraryID>/<itemKey>`) for cross-paper trays. */
+  sourceKey?: string;
+  /** Optional source paper title for cross-paper attribution. */
+  sourceTitle?: string;
 };
 
 export type ContextItemInput = Omit<ContextItem, "id">;
@@ -39,6 +43,7 @@ export function contextItemKey(item: ContextItemInput): string {
     : "";
   return [
     item.kind,
+    item.sourceKey ?? "",
     item.page ?? "",
     normalizeKeyText(item.text),
     normalizeKeyText(item.caption),
@@ -63,6 +68,12 @@ export function addContextItem(
     ...(incoming.page && incoming.page > 0 ? { page: incoming.page } : {}),
     ...(incoming.image?.data ? { image: incoming.image } : {}),
     ...(incoming.label?.trim() ? { label: incoming.label.trim() } : {}),
+    ...(incoming.sourceKey?.trim()
+      ? { sourceKey: incoming.sourceKey.trim() }
+      : {}),
+    ...(incoming.sourceTitle?.trim()
+      ? { sourceTitle: incoming.sourceTitle.trim() }
+      : {}),
   };
   if (!cleaned.text && !cleaned.caption && !cleaned.comment && !cleaned.image) {
     return { items: [...list], added: false, duplicate: false };
@@ -121,7 +132,8 @@ export function formatContextItemsForPrompt(
     items[0].kind === "text" &&
     !items[0].image &&
     !items[0].comment &&
-    !items[0].caption
+    !items[0].caption &&
+    !items[0].sourceTitle
   ) {
     return items[0].text;
   }
@@ -130,6 +142,7 @@ export function formatContextItemsForPrompt(
   items.forEach((item, idx) => {
     const num = idx + 1;
     const headParts = [`[${num}] ${kindHeading(item.kind)}`];
+    if (item.sourceTitle) headParts.push(item.sourceTitle);
     if (item.label) headParts.push(item.label);
     if (item.page) headParts.push(`p. ${item.page}`);
     if (item.image) {
