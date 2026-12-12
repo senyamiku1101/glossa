@@ -2,7 +2,7 @@ import { config } from "../../package.json";
 import { getString } from "../utils/locale";
 import { ensureStylesheet } from "../utils/stylesheet";
 import * as queue from "./markdownPrep/queue";
-import { findHostedAttachment } from "./markdownPrep/store";
+import { findHostedAttachment, findPreparedBody } from "./markdownPrep/store";
 import { readSettings } from "./markdownPrep/settings";
 import { testPaddleConnection } from "./markdownPrep/paddle";
 import { testMineruConnection } from "./markdownPrep/mineru";
@@ -22,6 +22,20 @@ function report(error: unknown) {
 }
 function alertText(message: string) {
   Zotero.alert(Zotero.getMainWindow(), "Glossa", message);
+}
+function confirmText(message: string): boolean {
+  try {
+    if (typeof Services !== "undefined" && Services?.prompt?.confirm) {
+      return Services.prompt.confirm(
+        Zotero.getMainWindow() as any,
+        "Glossa",
+        message,
+      );
+    }
+  } catch (error) {
+    ztoolkit.log("[Glossa] confirm prompt failed", error);
+  }
+  return true;
 }
 function settings() {
   Zotero.Utilities.Internal.openPreferences(config.addonID);
@@ -66,11 +80,43 @@ function selectionOrCurrentPdf(): Zotero.Item[] {
 }
 export async function convertItemsInteractive(items: Zotero.Item[]) {
   try {
-    if (!queue.collectTargets(items).pdfs.length) {
+    const pdfs = queue.collectTargets(items).pdfs;
+    if (!pdfs.length) {
       alertText(
         text("markdown-no-current-pdf", "请选择 PDF 或包含 PDF 的条目"),
       );
       return;
+    }
+    const editedPdfs: Zotero.Item[] = [];
+    const uneditedPdfs: Zotero.Item[] = [];
+    for (const pdf of pdfs) {
+      const prepared = await findPreparedBody(pdf).catch(() => undefined);
+      if (prepared?.userModified) editedPdfs.push(pdf);
+      else uneditedPdfs.push(pdf);
+    }
+    if (editedPdfs.length > 0) {
+      const msg = (() => {
+        try {
+          const localized = getString("markdown-confirm-overwrite-edited", {
+            args: { count: editedPdfs.length },
+          });
+          if (
+            localized &&
+            !localized.includes("markdown-confirm-overwrite-edited")
+          ) {
+            return localized;
+          }
+        } catch {
+          // Fall back to default message.
+        }
+        return `检测到 ${editedPdfs.length} 份已手动编辑的 Markdown 正文，重新转换将覆盖你的修改。确定继续覆盖吗？`;
+      })();
+      if (!confirmText(msg)) {
+        if (uneditedPdfs.length > 0) {
+          await queue.enqueueItems(uneditedPdfs, { force: true });
+        }
+        return;
+      }
     }
     await queue.enqueueItems(items, { force: true });
   } catch (error) {
@@ -90,11 +136,48 @@ export function testCurrentProviderConnection() {
 export async function deleteSelectionInteractive(
   items = selectionOrCurrentPdf(),
 ) {
-  let removed = 0;
-  for (const pdf of queue.collectTargets(items).pdfs)
-    if (await queue.deleteBodyForPDF(pdf)) removed++;
-  if (!removed)
+  const pdfs = queue.collectTargets(items).pdfs;
+  const withBody: Zotero.Item[] = [];
+  let editedCount = 0;
+  for (const pdf of pdfs) {
+    const prepared = await findPreparedBody(pdf).catch(() => undefined);
+    if (prepared) {
+      withBody.push(pdf);
+      if (prepared.userModified) editedCount++;
+    } else if (await findHostedAttachment(pdf).catch(() => undefined)) {
+      withBody.push(pdf);
+    }
+  }
+  if (!withBody.length) {
     alertText(text("markdown-body-none", "所选条目没有托管的 Markdown 正文"));
+    return;
+  }
+  if (withBody.length > 1 || editedCount > 0) {
+    const msg = (() => {
+      try {
+        const key =
+          editedCount > 0
+            ? "markdown-confirm-trash-edited"
+            : "markdown-confirm-trash-batch";
+        const localized = getString(key, {
+          args:
+            editedCount > 0
+              ? { count: withBody.length, edited: editedCount }
+              : { count: withBody.length },
+        });
+        if (localized && !localized.includes(key)) return localized;
+      } catch {
+        // Fall back to default message.
+      }
+      return editedCount > 0
+        ? `即将把 ${withBody.length} 份 Markdown 正文（其中 ${editedCount} 份包含手动编辑）移入 Zotero 回收站。确定继续吗？`
+        : `即将把 ${withBody.length} 份 Markdown 正文附件移入 Zotero 回收站。确定继续吗？`;
+    })();
+    if (!confirmText(msg)) return;
+  }
+  for (const pdf of withBody) {
+    await queue.deleteBodyForPDF(pdf);
+  }
 }
 const windows = new Map<Window, () => void>();
 const menuIDs: string[] = [];

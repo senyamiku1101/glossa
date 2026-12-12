@@ -19,6 +19,7 @@ import {
 } from "./readerAlign";
 import { readSettings } from "./settings";
 import {
+  fileStat,
   isLibraryWritable,
   readPreparedAsset,
   readPreparedLayout,
@@ -30,6 +31,7 @@ const MAX_CACHED_LAYOUTS = 4;
 
 type LayoutCacheEntry = {
   key: string;
+  bodyStatKey: string;
   layout: PreparedLayout;
   visualByPage: Map<number, PageVisualTarget[]>;
 };
@@ -103,6 +105,16 @@ function bytesToBase64(bytes: Uint8Array): string {
   return out;
 }
 
+async function readBodyStatKey(bodyPath?: string): Promise<string> {
+  if (!bodyPath || typeof fileStat !== "function") return "";
+  try {
+    const stat = await fileStat(bodyPath);
+    return stat ? `${stat.size}:${stat.mtime}` : "";
+  } catch {
+    return "";
+  }
+}
+
 async function loadPreparedEntry(
   attachment: Zotero.Item | undefined,
 ): Promise<LayoutCacheEntry | undefined> {
@@ -115,9 +127,12 @@ async function loadPreparedEntry(
   const versionKey = `${mtime}|${state?.updatedAt ?? 0}|${state?.hostedAttachmentKey ?? ""}`;
   const hit = layoutCache.get(cacheId);
   if (hit && hit.key === versionKey) {
-    layoutCache.delete(cacheId);
-    layoutCache.set(cacheId, hit);
-    return hit;
+    const currentBodyStat = await readBodyStatKey(hit.layout.bodyPath);
+    if (currentBodyStat === hit.bodyStatKey) {
+      layoutCache.delete(cacheId);
+      layoutCache.set(cacheId, hit);
+      return hit;
+    }
   }
   const layout = await readPreparedLayout(attachment, {
     legacyAttachmentKey: state?.hostedAttachmentKey,
@@ -128,8 +143,10 @@ async function loadPreparedEntry(
     layoutCache.delete(cacheId);
     return undefined;
   }
+  const bodyStatKey = await readBodyStatKey(layout.bodyPath);
   const entry: LayoutCacheEntry = {
     key: versionKey,
+    bodyStatKey,
     layout,
     visualByPage: new Map(),
   };

@@ -4,6 +4,70 @@ All notable changes to Glossa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-12
+
+### Added
+
+- **User-edited Markdown overwrite & batch-trash confirmation**: manually
+  re-converting PDFs now detects manually edited `[Glossa] Body` Markdown
+  attachments and asks for confirmation first (converting any unedited PDFs in
+  the selection even if overwrite is declined); moving multiple or manually
+  edited Markdown bodies to Zotero Trash also confirms upfront.
+- **Session storage error retry button**: when a local conversation file fails
+  to read or save, the warning banner in the chat transcript now includes an
+  inline **Retry** button that either re-reads the file or retries saving
+  in-memory turns without overwriting unreadable files with blank placeholders.
+
+### Changed
+
+- **Trash-safe Markdown body & collection deletion**: deleting a Glossa
+  Markdown body attachment now moves it to Zotero Trash (`trashTx`) instead of
+  permanently erasing it (`eraseTx`), ignores trashed attachments during lookup,
+  and preserves manually edited Markdown bodies when a source PDF is removed.
+  Collection deletion fallback also uses soft-trash (`deleted = true`) instead
+  of `eraseTx`, and `collection_delete(trashItems=true)` now additionally
+  requires `itemsAndTrash` permission.
+- **Action-level destructive write gating for Agent**: `body_convert`
+  (`action: "delete_body"`), `semantic_index` (`action: "clear"`), and
+  `board_write` (`action: "remove"`) are now gated by `allowDestructive`
+  alongside `item_trash` and `collection_delete` (filtered from tool schemas and
+  blocked on execution when destructive writes are disabled, and highlighted as
+  high-risk when enabled).
+- **Atomic credential & profile switching**: replacing saved keys uses
+  `Services.logins.modifyLogin` in place; profile and settings switches commit
+  chat and embedding credentials atomically (with rollback on failure) before
+  updating URL/model preferences, preventing locked login stores or cancelled
+  primary-password prompts from pairing a new endpoint with stale or empty keys.
+- **Single-pass XPI source bundle parity**: `scripts/pack-source.mjs` now
+  synchronizes `typings/i10n.d.ts` from `addon/locale/**/*.ftl` before packing
+  `addon/source/` and running `tsc --noEmit`, ensuring the embedded AGPL source
+  tree matches the working tree SHA-256 on the first `npm run build` (enforced
+  by `scripts/check-locales.mjs`).
+
+### Fixed
+
+- **Markdown content, layout alignment & external edits**: preserved pre-heading
+  lead-in text and headingless documents in `splitPreparedMarkdown`; unified
+  `fresh !== false` checks across Agent briefings and MCP read/search tools;
+  disabled stale layout offset maps when a hosted Markdown body was manually
+  edited; checked hosted Markdown file `size:mtime` in `readerBridge` so
+  external editor saves invalidate cached layout maps immediately; and refreshed
+  stale unedited bodies during non-forced `enqueueItems`.
+- **Cloud OCR queue & multi-reader lifecycle**: removed the idle 600 ms queue
+  wake timer, verified provider/endpoint/model/config/PDF fingerprint before
+  resuming cloud jobs, isolated per-document selection popups across multiple
+  open PDF tabs with UTF-16 surrogate-pair-safe paragraph offsets, and fixed
+  cross-library attachment key collisions.
+- **Agent, MCP & semantic index integrity**: rejected empty or duplicate
+  `toolCallId`s in a batch, required matching `batchId` on approval submission,
+  validated embedding response indices/dimensions/`Number.isFinite` and only
+  published new semantic snapshots after disk persistence succeeded, prioritized
+  changed/stale items alongside unindexed items in batched `semantic_index`
+  runs, deduplicated `item_import_identifier` in a single library pass
+  (including intra-batch duplicates and arXiv IDs), atomically pre-validated
+  `glossary_write` batches while rejecting unpersisted `note` fields, and
+  removed unreachable legacy item-pane viewport code.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

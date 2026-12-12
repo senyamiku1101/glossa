@@ -167,7 +167,9 @@ export class ConversationStore {
 
   ensureLoaded(key: string, label = ""): Promise<Conversation> {
     const convo = this.get(key, label);
-    if (convo.loaded) return Promise.resolve(convo);
+    // Failed reads leave an untrusted placeholder. Only an explicit retry may
+    // read again; normal view refreshes must not spin on a damaged file.
+    if (convo.loaded || convo.storageError) return Promise.resolve(convo);
     let loading = this.loads.get(key);
     if (!loading) {
       const queued = this.writes.get(key) || Promise.resolve();
@@ -184,8 +186,7 @@ export class ConversationStore {
           return convo;
         })
         .catch((error) => {
-          // Keep the original file intact, and block writes until a restart/retry.
-          convo.loaded = true;
+          // Never persist the blank placeholder over an unreadable file.
           convo.storageError = true;
           ztoolkit.log("[Glossa] cannot load sessions", key, error);
           return convo;
@@ -320,6 +321,8 @@ export class ConversationStore {
     const previousTitle = sessionTitle(session.turns);
     const turns = removeExchange(session.turns, turnIndex);
     if (!turns) return false;
+    if (turnIndex === session.turns.length - 1)
+      session.lastContextDetail = undefined;
     session.turns = turns;
     session.updatedAt = new Date().toISOString();
     // Keep a renamed title; refresh an automatic one after its first question
@@ -456,9 +459,7 @@ export class ConversationStore {
   commitPending(key: string, id: string, question: Turn, answer: Turn) {
     const session = this.session(key, id);
     if (!session) return;
-    if (session.pending?.contextDetail) {
-      session.lastContextDetail = session.pending.contextDetail;
-    }
+    session.lastContextDetail = session.pending?.contextDetail;
     session.pending = undefined;
     session.turns.push(question, answer);
     if (!session.title) session.title = sessionTitle(session.turns);
@@ -496,12 +497,10 @@ export class ConversationStore {
     const convo = this.convos.get(key);
     if (!convo || !convo.storageError) return;
     convo.storageError = false;
-    if (!convo.loaded) {
-      void this.ensureLoaded(key, convo.label);
-      return;
-    }
+    if (!convo.loaded) return this.ensureLoaded(key, convo.label);
     this.save(convo);
     this.emit(key, "changed");
+    return this.writes.get(key);
   }
 
   private filePath(key: string) {
@@ -558,7 +557,7 @@ export class ConversationStore {
    * multiple updates never queue duplicate full-JSON copies in memory.
    */
   private save(convo: Conversation) {
-    if (convo.storageError) return;
+    if (!convo.loaded || convo.storageError) return;
     const key = convo.key;
     if (!this.filePath(key)) return;
     this.pendingSaves.add(key);

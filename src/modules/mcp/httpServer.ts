@@ -169,9 +169,13 @@ export class McpHttpServer {
 
   private readonly listener = {
     onSocketAccepted: async (
-      _socket: unknown,
+      socket: unknown,
       transport: XPCOMTransport,
     ): Promise<void> => {
+      if (!this.running || socket !== this.socket) {
+        transport.close(0);
+        return;
+      }
       let input: any = null;
       let output: any = null;
       this.activeTransports.add(transport);
@@ -267,8 +271,9 @@ export class McpHttpServer {
       }
     },
 
-    onStopListening: (_socket: unknown, status: number): void => {
-      if (this.running) {
+    onStopListening: (socket: unknown, status: number): void => {
+      // close() can notify us after another listener has already started.
+      if (this.running && socket === this.socket) {
         this.running = false;
         this.listeningPort = 0;
         ztoolkit.log(

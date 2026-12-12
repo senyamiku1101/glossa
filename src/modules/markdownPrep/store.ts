@@ -430,7 +430,7 @@ function describeError(error: unknown): string {
   }
 }
 
-async function fileStat(
+export async function fileStat(
   path: string,
 ): Promise<{ size: number; mtime: number } | undefined> {
   try {
@@ -586,7 +586,7 @@ export async function findHostedAttachment(
   const seen = new Set<string>();
   const candidates: Zotero.Item[] = [];
   const push = (item: Zotero.Item | undefined) => {
-    if (!item || seen.has(item.key)) return;
+    if (!item || item.deleted || seen.has(item.key)) return;
     if (!isHostedTitle(item.getField("title") as string)) return;
     if (item.attachmentContentType !== HOSTED_CONTENT_TYPE) return;
     seen.add(item.key);
@@ -758,7 +758,7 @@ async function readCachedBody(
       mtime: fingerprint.mtime,
     });
     if (!entry) return undefined;
-    const cached = await loadCacheEntry(entry.dir);
+    const cached = await loadCacheEntry(entry.dir, "body");
     if (!cached || cached.meta.sourceKey !== pdf.key) return undefined;
     if (bodySha1(cached.markdown) !== cached.meta.bodySha1) return undefined;
     return { markdown: cached.markdown, meta: cached.meta };
@@ -776,7 +776,7 @@ export async function deleteBodyForPDF(
     if (!attachment || !isLibraryWritable(pdf.libraryID)) return false;
     const meta = await readMetaHead(attachment);
     if (!meta || meta.sourceKey !== pdf.key) return false;
-    await attachment.eraseTx();
+    await Zotero.Items.trashTx([attachment.id]);
     return true;
   });
 }
@@ -808,6 +808,7 @@ export type ContextBody = {
 export type PreparedBodyRef = {
   origin: "hosted-md";
   fresh: boolean;
+  userModified?: boolean;
   meta: HostedBodyMeta;
   attachment: Zotero.Item;
   info: { bodyPath?: string; legacyAttachmentKey: string };
@@ -822,6 +823,7 @@ export async function findPreparedBody(
   return {
     origin: "hosted-md",
     fresh: await bodyStillMatches(pdf, read.meta, await currentStat(pdf)),
+    userModified: read.userModified,
     meta: read.meta,
     attachment: read.attachment,
     info: {
@@ -838,18 +840,20 @@ export async function readBodyForContext(
     allowCache?: boolean;
   } = {},
 ): Promise<ContextBody | undefined> {
-  const p = await findPreparedBody(pdf, options.legacyAttachmentKey);
+  const attachment = await findHostedAttachment(
+    pdf,
+    options.legacyAttachmentKey,
+  );
+  const read = attachment && (await readHostedAttachment(attachment));
   const current = await currentStat(pdf);
-  if (p) {
-    const read = await readHostedAttachment(p.attachment);
-    if (read && read.meta.sourceKey === pdf.key)
-      return {
-        ...read,
-        origin: "hosted-md",
-        bodyPath: p.info.bodyPath,
-        fresh: p.fresh,
-        sourceFileMissing: !current,
-      };
+  if (read && read.meta.sourceKey === pdf.key) {
+    return {
+      ...read,
+      origin: "hosted-md",
+      bodyPath: (await read.attachment.getFilePathAsync()) || undefined,
+      fresh: await bodyStillMatches(pdf, read.meta, current),
+      sourceFileMissing: !current,
+    };
   }
   if (options.allowCache && options.fingerprint) {
     const cached = await readCachedBody(pdf, options.fingerprint);
@@ -895,12 +899,13 @@ export async function readPreparedLayout(
   const hostedRoot = body.bodyPath ? paths().parent(body.bodyPath) : undefined;
   let blocks: BlockLoc[] = [];
   let cacheDir: string | undefined;
-  let markdown = body.markdown;
+  const markdown = body.markdown;
 
   // 1. Prefer the synced `glossa-blocks.json` shipped beside body.md inside
   //    the Zotero Markdown attachment storage directory (works across devices
   //    with zero local cache).
-  if (hostedRoot) {
+  // User edits can change both offsets and text, invalidating both maps.
+  if (hostedRoot && !body.userModified) {
     try {
       const raw = await readText(
         paths().join(hostedRoot, HOSTED_BLOCKS_FILENAME),
@@ -918,7 +923,7 @@ export async function readPreparedLayout(
 
   // 2. Fallback to the local working cache for older bodies that have not yet
   //    been backfilled with `glossa-blocks.json`.
-  if (blocks.length === 0) {
+  if (blocks.length === 0 && !body.userModified) {
     try {
       const index = await loadCacheIndex();
       const entry = findAnyCacheEntry(index, {
@@ -927,17 +932,40 @@ export async function readPreparedLayout(
         mtime: body.meta.mtime,
       });
       if (entry) {
-        const cached = await loadCacheEntry(entry.dir);
-        if (cached && cached.meta.sourceKey === pdf.key) {
-          blocks = cached.blocks;
-          cacheDir = entry.dir;
-          // When the hosted body was not edited by the user, prefer the cached
-          // body whose offsets match `blocks.json` verbatim.
-          if (
-            !body.userModified &&
-            bodySha1(cached.markdown) === cached.meta.bodySha1
+        const cached = await loadCacheEntry(entry.dir, "layout");
+        if (
+          cached &&
+          cached.meta.sourceKey === pdf.key &&
+          bodySha1(cached.markdown) === cached.meta.bodySha1
+        ) {
+          if (cached.markdown === markdown) {
+            blocks = cached.blocks;
+            cacheDir = entry.dir;
+          } else if (
+            hostedRoot &&
+            cached.meta.parser === body.meta.parser &&
+            cached.meta.configVersion === body.meta.configVersion &&
+            cached.meta.assetMode === "relative"
           ) {
-            markdown = cached.markdown;
+            // Older bundles flatten image paths. Verify the remapped text,
+            // rather than attaching offsets from another conversion of this PDF.
+            const full = await loadCacheEntry(entry.dir);
+            if (
+              full &&
+              full.markdown === cached.markdown &&
+              full.resources.length
+            ) {
+              const files = planBundleAssetFiles(
+                hostedAssetToken(full.meta, full.resources),
+                full.resources,
+              );
+              const mapped = remapBlocksForHostedBundle(
+                full.blocks,
+                full.markdown,
+                files,
+              );
+              if (mapped.markdown === markdown) blocks = mapped.blocks;
+            }
           }
         }
       }
@@ -1012,20 +1040,18 @@ export async function readPreparedAsset(
   return undefined;
 }
 
+/** Derive a tag from the same body the caller will actually index. */
 export async function getBodyCacheTag(
-  pdf: Zotero.Item,
-  state?: Pick<PrepState, "updatedAt" | "hostedAttachmentKey">,
+  read: ContextBody | undefined,
+  state?: Pick<PrepState, "updatedAt">,
 ): Promise<string> {
-  const read = await readBodyForContext(pdf, {
-    legacyAttachmentKey: state?.hostedAttachmentKey,
-  });
   const stat = read?.bodyPath && (await fileStat(read.bodyPath));
   return [
     state?.updatedAt || 0,
     read?.attachment?.key || "",
     read?.meta.bodySha1 || "",
     stat ? stat.size + ":" + stat.mtime : "",
-    read ? bodySha1(read.markdown) : "",
+    read?.userModified ? bodySha1(read.markdown) : read?.meta.bodySha1 || "",
   ].join("|");
 }
 export function safeMarkdownFilename(filename: string): string {
@@ -1051,9 +1077,11 @@ function serializePdfTask<T>(
   const key = pdf.libraryID + ":" + pdf.key;
   const next = (writes.get(key) || Promise.resolve()).catch(() => {}).then(fn);
   writes.set(key, next);
-  void next.finally(() => {
+  const cleanup = () => {
     if (writes.get(key) === next) writes.delete(key);
-  });
+  };
+  // finally() would create a second, unobserved rejection when fn fails.
+  void next.then(cleanup, cleanup);
   return next;
 }
 function serializeWrite(
@@ -1356,7 +1384,12 @@ export function backfillHostedBlocksFromCacheOnce(): Promise<number> {
           if (!root) return false;
 
           const read = await readHostedAttachment(hosted);
-          if (!read || read.meta.sourceKey !== targetPdf.key) return false;
+          if (
+            !read ||
+            read.userModified ||
+            read.meta.sourceKey !== targetPdf.key
+          )
+            return false;
           if (
             read.meta.md5 &&
             cached.meta.md5 &&

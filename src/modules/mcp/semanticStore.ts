@@ -373,19 +373,21 @@ export class SemanticStore {
           chunks &&
           centroids &&
           manifest.identity === identity &&
+          chunks.dim === manifest.dim &&
+          centroids.dim === manifest.dim &&
           chunks.count === manifest.chunks.length &&
           centroids.count === manifest.items.length
         ) {
-          this.bucket = { identity, hash, manifest, chunks, centroids };
-          return this.bucket;
+          return { identity, hash, manifest, chunks, centroids };
         }
       }
-      this.bucket = this.emptyBucket(identity, hash);
-      return this.bucket;
+      return this.emptyBucket(identity, hash);
     })();
     this.loadingBucket = { hash, promise: loadPromise };
     try {
       const bucket = await loadPromise;
+      // A model switch, successful write or clear can supersede a cold read.
+      if (this.loadingBucket?.promise === loadPromise) this.bucket = bucket;
       return { config, configured, bucket };
     } finally {
       if (this.loadingBucket?.promise === loadPromise) {
@@ -403,6 +405,51 @@ export class SemanticStore {
       out.add(`${item.libraryID}/${item.itemKey}`);
     }
     return out;
+  }
+
+  /**
+   * Partition candidate items into unindexed, stale (fingerprint changed since
+   * last index), and up-to-date so repeated batched `semantic_index` calls
+   * refresh changed items anywhere in a large library without starving tail items.
+   */
+  async prioritizeCandidates(items: Zotero.Item[]): Promise<{
+    ordered: Zotero.Item[];
+    unindexedCount: number;
+    staleCount: number;
+  }> {
+    const { bucket } = await this.ensureBucket();
+    const existingByKey = new Map<string, SemanticItemMeta>();
+    for (const m of bucket.manifest.items) {
+      existingByKey.set(`${m.libraryID}/${m.itemKey}`, m);
+    }
+    const unindexed: Zotero.Item[] = [];
+    const stale: Zotero.Item[] = [];
+    const upToDate: Zotero.Item[] = [];
+    for (const item of items) {
+      const existing = existingByKey.get(`${item.libraryID}/${item.key}`);
+      if (!existing) {
+        unindexed.push(item);
+        continue;
+      }
+      try {
+        const built = await this.buildChunksForItem(item);
+        if (
+          built.chunks.length > 0 &&
+          built.fingerprint !== existing.fingerprint
+        ) {
+          stale.push(item);
+        } else {
+          upToDate.push(item);
+        }
+      } catch {
+        stale.push(item);
+      }
+    }
+    return {
+      ordered: [...unindexed, ...stale, ...upToDate],
+      unindexedCount: unindexed.length,
+      staleCount: stale.length,
+    };
   }
 
   private async persistBucket(bucket: LoadedBucket): Promise<void> {
@@ -488,7 +535,7 @@ export class SemanticStore {
       if (prepared && prepared.fresh !== false && prepared.markdown.trim()) {
         source = "glossa-markdown";
         bodyTag =
-          (await this.deps.getBodyCacheTag(pdf).catch(() => "")) ||
+          (await this.deps.getBodyCacheTag(prepared).catch(() => "")) ||
           prepared.meta.bodySha1 ||
           String(prepared.markdown.length);
         const { sections, body } = splitPreparedMarkdown(prepared.markdown);
@@ -562,12 +609,19 @@ export class SemanticStore {
         );
       }
 
-      const eligible = options.items.filter(
-        (it) =>
-          it &&
-          !(it as any).deleted &&
-          (it.isRegularItem?.() || (it.isPDFAttachment?.() && !it.parentKey)),
-      );
+      const seen = new Set<string>();
+      const eligible = options.items.filter((it) => {
+        if (
+          !it ||
+          it.deleted ||
+          !(it.isRegularItem?.() || (it.isPDFAttachment?.() && !it.parentKey))
+        )
+          return false;
+        const key = `${it.libraryID}/${it.key}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
 
       this.progress = {
         running: true,
@@ -608,25 +662,25 @@ export class SemanticStore {
         for (const s of stagedBatch) {
           if (s.replacesExisting) replaceKeys.add(s.key);
         }
-        if (replaceKeys.size > 0) {
-          const compacted = compactIndexWithoutItems(
-            bucket.manifest,
-            bucket.chunks,
-            bucket.centroids,
-            replaceKeys,
-          );
-          bucket.manifest = compacted.manifest;
-          bucket.chunks = compacted.chunkStore;
-          bucket.centroids = compacted.centroidStore;
-        }
-        const batchDim = stagedBatch[0].dim;
-        if (bucket.manifest.dim === 0) {
-          bucket.manifest.dim = batchDim;
-          bucket.chunks = createEmptyVectorStore(batchDim);
-          bucket.centroids = createEmptyVectorStore(batchDim);
-        }
-        const baseChunkOffset = bucket.manifest.chunks.length;
-        const baseCentroidOffset = bucket.manifest.items.length;
+        // Build a private snapshot. Readers and retries must only see batches
+        // whose manifest and both vector files have been committed.
+        const {
+          manifest: base,
+          chunkStore,
+          centroidStore,
+        } = compactIndexWithoutItems(
+          bucket.manifest,
+          bucket.chunks,
+          bucket.centroids,
+          replaceKeys,
+        );
+        const manifest =
+          base === bucket.manifest
+            ? { ...base, items: [...base.items], chunks: [...base.chunks] }
+            : base;
+        manifest.dim ||= stagedBatch[0].dim;
+        const baseChunkOffset = manifest.chunks.length;
+        const baseCentroidOffset = manifest.items.length;
         const allChunkVectors: ArrayLike<number>[] = [];
         const allCentroids: ArrayLike<number>[] = [];
         for (const s of stagedBatch) {
@@ -646,18 +700,29 @@ export class SemanticStore {
             chunkCount: s.chunks.length,
             centroidIndex,
           };
-          bucket.manifest.items.push(itemMeta);
-          bucket.manifest.chunks.push(...s.chunks);
-          bucket.manifest.updatedAt = s.indexedAt;
-          existingByKey.set(s.key, itemMeta);
+          manifest.items.push(itemMeta);
+          manifest.chunks.push(...s.chunks);
+          manifest.updatedAt = s.indexedAt;
         }
-        bucket.chunks = appendQuantizedVectors(bucket.chunks, allChunkVectors);
-        bucket.centroids = appendQuantizedVectors(
-          bucket.centroids,
-          allCentroids,
-        );
+        const next = {
+          ...bucket,
+          manifest,
+          chunks: appendQuantizedVectors(chunkStore, allChunkVectors),
+          centroids: appendQuantizedVectors(centroidStore, allCentroids),
+        };
+        try {
+          await this.persistBucket(next);
+        } catch (error) {
+          this.progress.failed += stagedBatch.length;
+          this.progress.lastError = String(error);
+          throw error;
+        }
+        Object.assign(bucket, next);
+        if (this.loadingBucket?.hash === bucket.hash)
+          this.loadingBucket = undefined;
+        if (this.bucket?.hash === bucket.hash) this.bucket = bucket;
+        this.progress.indexed += stagedBatch.length;
         stagedBatch.length = 0;
-        await this.persistBucket(bucket);
       };
 
       for (const item of eligible) {
@@ -711,12 +776,6 @@ export class SemanticStore {
             excerpt: c.text.slice(0, EXCERPT_LIMIT),
           }));
 
-          // Deduplicate if the same item appeared twice in one call's input list.
-          const dupIdx = stagedBatch.findIndex(
-            (entry) => entry.key === itemCompositeKey,
-          );
-          if (dupIdx >= 0) stagedBatch.splice(dupIdx, 1);
-
           const indexedAt = new Date().toISOString();
           stagedBatch.push({
             key: itemCompositeKey,
@@ -733,11 +792,6 @@ export class SemanticStore {
             centroid,
             replacesExisting: Boolean(existing),
           });
-
-          this.progress.indexed++;
-          if (stagedBatch.length >= SAVE_BATCH_INTERVAL) {
-            await flushStagedBatch();
-          }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           this.progress.failed++;
@@ -746,6 +800,8 @@ export class SemanticStore {
         }
 
         this.progress.processed++;
+        // A failed snapshot affects the whole batch, not just the last item.
+        if (stagedBatch.length >= SAVE_BATCH_INTERVAL) await flushStagedBatch();
         this.emit();
       }
 
@@ -874,6 +930,7 @@ export class SemanticStore {
     try {
       const { identity, hash } = this.resolveEmbeddingConfig();
       await this.deps.removeBucketFiles(hash);
+      if (this.loadingBucket?.hash === hash) this.loadingBucket = undefined;
       this.bucket = this.emptyBucket(identity, hash);
       this.emit();
     } finally {

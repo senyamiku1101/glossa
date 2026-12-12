@@ -595,6 +595,33 @@ assert(
   "parseEmbeddings rejects a short list",
   throws(() => parseEmbeddings({ data: [] }, 1)),
 );
+assert(
+  "unindexed embedding rows preserve input order",
+  parseEmbeddings(
+    { data: [{ embedding: [2] }, { embedding: [1] }] },
+    2,
+  )[0][0] === 2,
+);
+for (const [kind, data] of [
+  ["empty vector", [{ embedding: [] }]],
+  ["invalid number", [{ embedding: [NaN] }]],
+  ["numeric string", [{ embedding: ["1"] }]],
+  ["ragged vectors", [{ embedding: [1] }, { embedding: [1, 2] }]],
+  [
+    "duplicate index",
+    [
+      { index: 0, embedding: [1] },
+      { index: 0, embedding: [2] },
+    ],
+  ],
+  ["missing index", [{ index: 1, embedding: [1] }, { embedding: [2] }]],
+  ["out of range", [{ index: 1, embedding: [1] }]],
+]) {
+  assert(
+    `parseEmbeddings rejects ${kind}`,
+    throws(() => parseEmbeddings({ data }, data.length)),
+  );
+}
 
 // ---- config.ts
 

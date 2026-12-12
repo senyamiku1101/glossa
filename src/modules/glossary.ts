@@ -64,17 +64,57 @@ class GlossaryStore {
   }
 
   save(term: GlossaryTerm, previousSource?: string): Promise<void> {
-    const prepared = prepareTerm(term);
-    if (!prepared.ok) {
-      return Promise.reject(new GlossaryError(getString("glossary-invalid")));
+    return this.saveBatch([{ term, previousSource }]).then(() => undefined);
+  }
+
+  /**
+   * Atomically validate and persist a batch of glossary terms in a single
+   * disk write: if any entry is invalid or causes a rename conflict, no
+   * earlier entries are written.
+   */
+  saveBatch(
+    entries: ReadonlyArray<{ term: GlossaryTerm; previousSource?: string }>,
+  ): Promise<GlossaryTerm[]> {
+    const preparedEntries: Array<{
+      term: GlossaryTerm;
+      key: string;
+      previousSource?: string;
+    }> = [];
+    for (const entry of entries) {
+      const prepared = prepareTerm(entry.term);
+      if (!prepared.ok) {
+        return Promise.reject(new GlossaryError(getString("glossary-invalid")));
+      }
+      if (
+        entry.previousSource !== undefined &&
+        !glossaryKey(entry.previousSource)
+      ) {
+        return Promise.reject(new GlossaryError(getString("glossary-invalid")));
+      }
+      preparedEntries.push({
+        term: prepared.term,
+        key: prepared.key,
+        previousSource: entry.previousSource,
+      });
     }
+    if (!preparedEntries.length) return Promise.resolve([]);
+    let savedTerms: GlossaryTerm[] = [];
     return this.enqueue(async () => {
       await this.ensureLoaded();
-      const next = this.nextTerms(prepared.term, prepared.key, previousSource);
-      await this.persist(next);
-      this.index = buildGlossaryIndex(next);
+      let working = this.index.list();
+      for (const item of preparedEntries) {
+        working = this.applyTerm(
+          working,
+          item.term,
+          item.key,
+          item.previousSource,
+        );
+      }
+      await this.persist(working);
+      this.index = buildGlossaryIndex(working);
+      savedTerms = preparedEntries.map((item) => item.term);
       this.emit();
-    });
+    }).then(() => savedTerms);
   }
 
   remove(source: string): Promise<void> {
@@ -113,8 +153,12 @@ class GlossaryStore {
     return terms;
   }
 
-  private nextTerms(term: GlossaryTerm, key: string, previous?: string) {
-    const current = this.index.list();
+  private applyTerm(
+    current: GlossaryTerm[],
+    term: GlossaryTerm,
+    key: string,
+    previous?: string,
+  ) {
     const previousKey =
       previous === undefined ? undefined : glossaryKey(previous);
     if (previous !== undefined && !previousKey) {

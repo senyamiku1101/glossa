@@ -1,7 +1,7 @@
 /* global Buffer, URL, console, TextEncoder, TextDecoder */
 /**
- * Mocked Zotero verification for Phase 3 Glossa-exclusive MCP tools (9 tools):
- * body_get, body_blocks (multimodal image attachments), body_tasks,
+ * Mocked Zotero verification for Phase 3 Glossa-exclusive MCP tools (10 tools):
+ * body_get, body_search, body_blocks (multimodal image attachments), body_tasks,
  * body_convert (with 20-PDF quota guard), sessions_query, glossary_query,
  * glossary_write, board_list, and board_write.
  */
@@ -169,6 +169,7 @@ const toolsGlossaMod = await loadCjs(
   "src/modules/mcp/toolsGlossa.ts",
   {
     "../../utils/bodySearch": bodySearchUtil,
+    "../../utils/glossary": await loadCjs("src/utils/glossary.ts"),
     "../../utils/history": historyMod,
     "../../utils/mcpProtocol": mcpProtocol,
     "../../utils/paths": {
@@ -343,14 +344,11 @@ const SAMPLE_SESSION_FILE = JSON.stringify({
 });
 
 const glossaTools = toolsGlossaMod.createGlossaTools({
-  findPreparedBody: async (pdf) =>
-    pdf.key === "PDF00001"
-      ? { attachment: { key: "BODY0001" }, meta: SAMPLE_LAYOUT.meta }
-      : undefined,
   readBodyForContext: async (pdf) =>
     pdf.key === "PDF00001"
       ? {
           markdown: SAMPLE_MD,
+          attachment: { key: "BODY0001" },
           meta: SAMPLE_LAYOUT.meta,
           fresh: true,
           userModified: false,
@@ -408,6 +406,7 @@ const glossaTools = toolsGlossaMod.createGlossaTools({
   },
   retryItem: async (pdf) => {
     retriedKeys.push(pdf.key);
+    return pdf.key === "PDF00002";
   },
   deleteBodyForPDF: async (pdf) => {
     deletedBodyKeys.push(pdf.key);
@@ -619,9 +618,10 @@ assert.equal((await listTools()).length, 10);
 
   const retry = await callTool("body_convert", {
     action: "retry",
-    itemKeys: ["ITEM0002"],
+    itemKeys: ["ITEM0002", "ITEM0001"],
   });
   assert.deepEqual(retry.payload.data.retriedPdfKeys, ["PDF00002"]);
+  assert.equal(retry.payload.data.failed[0].key, "ITEM0001");
 
   const del = await callTool("body_convert", {
     action: "delete_body",
@@ -661,6 +661,41 @@ assert.equal((await listTools()).length, 10);
     text: "The blade passing frequency interacts with the boundary layer.",
   });
   assert.equal(match.payload.data.matched.length, 2);
+
+  const invalidBatch = await callTool("glossary_write", {
+    action: "upsert",
+    terms: [
+      { source: "not committed", target: "未提交" },
+      { source: "missing target" },
+    ],
+  });
+  assert.equal(invalidBatch.payload.error.code, "INVALID_PARAMS");
+  assert.equal(
+    (await callTool("glossary_query", { query: "未提交" })).payload.data.terms
+      .length,
+    0,
+  );
+
+  // Reject unpersisted `note` field and oversized `source` on later item before saving any earlier item
+  const noteRejected = await callTool("glossary_write", {
+    action: "upsert",
+    terms: [{ source: "aero", target: "气动", note: "not persisted" }],
+  });
+  assert.equal(noteRejected.payload.error.code, "INVALID_PARAMS");
+
+  const oversizeBatch = await callTool("glossary_write", {
+    action: "upsert",
+    terms: [
+      { source: "should rollback", target: "不应落盘" },
+      { source: "x".repeat(205), target: "超长原词" },
+    ],
+  });
+  assert.equal(oversizeBatch.payload.error.code, "INVALID_PARAMS");
+  assert.equal(
+    (await callTool("glossary_query", { query: "不应落盘" })).payload.data.terms
+      .length,
+    0,
+  );
 
   const upsert = await callTool("glossary_write", {
     action: "upsert",
@@ -739,7 +774,6 @@ assert.equal((await listTools()).length, 10);
 // 10. C01 + D02 regressions: body_blocks oversizedBytes short-circuit & body_search stale fallback
 {
   const staleTools = toolsGlossaMod.createGlossaTools({
-    findPreparedBody: async () => undefined,
     readBodyForContext: async () => ({
       markdown: "Stale markdown containing obsolete term",
       meta: { parser: "paddle", status: "done", quality: "good", pageCount: 1 },
@@ -807,6 +841,9 @@ assert.equal((await listTools()).length, 10);
   });
   assert.equal(staleRes.data.source, "zotero-pdf");
   assert.equal(staleRes.data.totalMatches, 1);
+  const current = await sCall("body_get", { itemKey: "ITEM0001" });
+  assert.equal(current.data.source, "zotero-pdf");
+  assert.match(current.data.markdown, /updated term/);
 
   // C01: oversizedBytes skips image cleanly without reading file bytes
   const bigImgRes = await sCall("body_blocks", {
@@ -824,5 +861,5 @@ assert.equal((await listTools()).length, 10);
 }
 
 console.log(
-  "MCP Glossa tools: all 9 Phase 3 tools verified (body_get outline/pages, body_blocks multimodal images+caps, body_tasks, body_convert 20-PDF quota guard, sessions_query, glossary_query/write, board_list/write)",
+  "MCP Glossa tools: all 10 Phase 3 tools verified (body_search, body_get outline/pages, body_blocks multimodal images+caps, body_tasks, body_convert 20-PDF quota guard, sessions_query, glossary_query/write, board_list/write)",
 );

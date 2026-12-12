@@ -11,6 +11,8 @@ import {
   AGENT_DESTRUCTIVE_WRITE_TOOLS,
   AGENT_SAFE_WRITE_TOOLS,
   buildWriteApprovalPreview,
+  filterDestructiveActionsFromSchema,
+  isAgentDestructiveCall,
   isAgentWriteTool,
   sanitizeSchemaForAgent,
   type AgentWritePolicy,
@@ -286,7 +288,10 @@ async function inspectItemPdfReadiness(item: Zotero.Item): Promise<{
   if (!pdf) return { hasPdf: false, glossaBodyReady: false };
   try {
     const prepared = await findPreparedBody(pdf);
-    return { hasPdf: true, glossaBodyReady: Boolean(prepared) };
+    return {
+      hasPdf: true,
+      glossaBodyReady: Boolean(prepared && prepared.fresh !== false),
+    };
   } catch {
     return { hasPdf: true, glossaBodyReady: false };
   }
@@ -346,7 +351,7 @@ export async function buildAgentBriefing(
       libraryID: ref.libraryID,
       collectionKey: ref.collectionKey,
       name: col ? col.name : ref.name,
-      itemCount: childItems.length || ref.itemCount || 0,
+      itemCount: col ? childItems.length : ref.itemCount || 0,
       sampleItems: childItems.slice(0, maxSamples).map((it) => ({
         itemKey: it.key,
         title: safeField(it, "title") || it.key,
@@ -529,16 +534,10 @@ export async function buildAgentBriefing(
   if (pdf) {
     try {
       const prepared = await readBodyForContext(pdf);
-      if (prepared && prepared.markdown.trim()) {
+      if (prepared && prepared.fresh !== false && prepared.markdown.trim()) {
         glossaBodyReady = true;
         pageCount = prepared.meta.pageCount || undefined;
         outline = extractMarkdownOutline(prepared.markdown).slice(0, 40);
-      } else {
-        const ref = await findPreparedBody(pdf).catch(() => undefined);
-        if (ref) {
-          glossaBodyReady = true;
-          pageCount = ref.meta.pageCount || undefined;
-        }
       }
     } catch {
       // Briefing lookup must never block asking a question.
@@ -833,7 +832,11 @@ export async function createAgentToolbox(
     (tool) => ({
       name: tool.name,
       description: tool.description,
-      parameters: sanitizeSchemaForAgent(tool.inputSchema),
+      parameters: filterDestructiveActionsFromSchema(
+        tool.name,
+        sanitizeSchemaForAgent(tool.inputSchema),
+        writePolicy.allowDestructive,
+      ),
     }),
   );
 
@@ -874,6 +877,14 @@ export async function createAgentToolbox(
         message: writePolicy.enabled
           ? `Tool "${name}" is not enabled in current Glossa Agent settings.`
           : `Tool "${name}" is not available while Glossa Agent write access is disabled.`,
+      };
+    } else if (
+      !writePolicy.allowDestructive &&
+      isAgentDestructiveCall(name, normalizedArgs)
+    ) {
+      blockedError = {
+        code: "PERMISSION_DENIED",
+        message: `Destructive action on "${name}" is disabled in current Glossa Agent settings.`,
       };
     } else if (
       ZOTERO_LIBRARY_WRITE_TOOLS.has(name) &&
@@ -920,6 +931,12 @@ export async function createAgentToolbox(
       );
     }
     const args = normalizeAgentToolArgs(name, rawArgs, briefing);
+    if (!writePolicy.allowDestructive && isAgentDestructiveCall(name, args)) {
+      return errorToolResult(
+        "PERMISSION_DENIED",
+        `Destructive action on "${name}" is disabled in current Glossa Agent settings.`,
+      );
+    }
 
     try {
       return await tool.handler(args, callCtx);

@@ -332,6 +332,9 @@ export type PrepState = {
   detail?: string;
   progress?: ProgressEvent;
   lastAttemptError?: string;
+  /** Settings digest paired with the source fingerprint at cloud submission. */
+  submittedConfig?: string;
+  submittedSource?: Pick<SourceFingerprint, "md5" | "size">;
   remote?: RemoteInfo;
 };
 

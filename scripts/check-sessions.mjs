@@ -26,6 +26,65 @@ async function load(path, imports = {}, globals = {}) {
   });
   return module.exports;
 }
+// Credential replacement must not first delete the only stored login.
+{
+  const saved = new Map();
+  let fail = false;
+  const logins = {
+    findLogins: () => [...saved.values()],
+    addLoginAsync: async (login) => saved.set(login.username, login),
+    modifyLogin: (old, next) => {
+      assert.equal(old, saved.get(next.username));
+      if (fail) throw new Error("locked");
+      saved.set(next.username, next);
+    },
+    removeLogin: (login) => saved.delete(login.username),
+  };
+  const legacy = new Map([["test.embed.key", "old-pref"]]);
+  const secrets = await load(
+    "src/utils/secrets.ts",
+    {
+      "../../package.json": {
+        config: { addonRef: "test", addonName: "Test", prefsPrefix: "test" },
+      },
+    },
+    {
+      Services: { logins },
+      Components: {
+        Constructor: () =>
+          class Login {
+            constructor(_origin, _action, _realm, username, password) {
+              Object.assign(this, { username, password });
+            }
+          },
+      },
+      Zotero: {
+        Prefs: {
+          get: (key) => legacy.get(key),
+          clear: (key) => legacy.delete(key),
+        },
+      },
+      ztoolkit: { log() {} },
+    },
+  );
+  await secrets.setSecret("api.key", "original");
+  fail = true;
+  await assert.rejects(secrets.setSecret("api.key", "replacement"), /locked/);
+  assert.equal(secrets.getSecret("api.key"), "original");
+  fail = false;
+  await secrets.setSecret("api.key", "replacement");
+  assert.equal(secrets.getSecret("api.key"), "replacement");
+  await secrets.setSecret("api.key", "");
+  assert.equal(saved.size, 0);
+  delete logins.addLoginAsync;
+  await secrets.migrateLegacySecrets();
+  assert.equal(legacy.get("test.embed.key"), "old-pref");
+  logins.addLogin = (login) => saved.set(login.username, login);
+  await secrets.migrateLegacySecrets();
+  assert.equal(legacy.size, 0);
+  assert.equal(secrets.getSecret("embed.key"), "old-pref");
+}
+
 const history = await load("src/utils/history.ts");
 const agentLoop = await load("src/utils/agentLoop.ts");
 const contextMetrics = await load("src/utils/contextMetrics.ts");
@@ -163,10 +222,23 @@ for (const raw of [
   const damaged = new ConversationStore();
   const bad = await damaged.ensureLoaded("1/BAD");
   assert.equal(bad.storageError, true);
+  assert.equal(bad.loaded, false);
   assert.equal(damaged.createSession("1/BAD"), undefined);
   damaged.renameSession("1/BAD", bad.activeId, "test");
+  await damaged.retryStorage("1/BAD");
   await flush(damaged);
-  assert.equal(disk.get("/sessions/u_BAD.json"), raw);
+  assert.equal(
+    disk.get("/sessions/u_BAD.json"),
+    raw,
+    "retry must not replace an unreadable file",
+  );
+  assert.equal(bad.storageError, true);
+  disk.set("/sessions/u_BAD.json", oldRaw);
+  await damaged.retryStorage("1/BAD");
+  assert.equal(bad.loaded, true);
+  assert.equal(bad.storageError, false);
+  assert.equal(damaged.active("1/BAD").turns[1].content, "Answer");
+  assert.equal(disk.get("/sessions/u_BAD.json"), oldRaw);
 }
 assert.equal(
   history.parseSessionFile(
@@ -198,6 +270,32 @@ assert.equal(failing.get("1/FAIL").storageError, true);
 assert.equal(failing.active("1/FAIL").turns.length, 2);
 assert.equal(failing.deleteSession("1/FAIL", failedId), false);
 failWrites = false;
+await failing.retryStorage("1/FAIL");
+assert.equal(failing.get("1/FAIL").storageError, false);
+assert.equal(
+  JSON.parse(disk.get("/sessions/u_FAIL.json")).sessions[0].turns[1].content,
+  "Answer",
+);
+
+// The inspector's ephemeral details belong to the last answer only.
+const recoveredSession = failing.active("1/FAIL");
+const commitWithDetails = () => {
+  failing.startPending("1/FAIL", failedId, "Question");
+  failing.updatePendingContext("1/FAIL", failedId, {}, { rounds: [1] });
+  failing.commitPending("1/FAIL", failedId, ...pair);
+};
+commitWithDetails();
+assert.equal(failing.deleteExchange("1/FAIL", failedId, 1), true);
+assert.ok(
+  recoveredSession.lastContextDetail,
+  "deleting an older exchange keeps the latest detail",
+);
+failing.commitPending("1/FAIL", failedId, ...pair);
+assert.equal(recoveredSession.lastContextDetail, undefined);
+commitWithDetails();
+assert.equal(failing.deleteExchange("1/FAIL", failedId, 5), true);
+assert.equal(recoveredSession.lastContextDetail, undefined);
+await flush(failing);
 
 // Deleting a translation result removes its question too and persists at once.
 const deleteStore = new ConversationStore();
@@ -574,89 +672,50 @@ console.log(
   "Session persistence, migration, failure protection, and async routing passed",
 );
 
-// Minimal DOM surface for the actual viewport controller. Check native navigation
-// is restored, unrelated reader tabs are untouched, and event listeners clean up.
-class Node {
-  classList = {
-    values: new Set(),
-    add: (value) => this.classList.values.add(value),
-    remove: (value) => this.classList.values.delete(value),
-    contains: (value) => this.classList.values.has(value),
-  };
-  listeners = new Map();
-  style = { removeProperty: (key) => delete this.style[key] };
-  hidden = false;
-  addEventListener(name, fn) {
-    this.listeners.set(name, fn);
-  }
-  removeEventListener(name, fn) {
-    if (this.listeners.get(name) === fn) this.listeners.delete(name);
-  }
+// The global dock replaces the old item-pane section. Only Glossa's legacy
+// entries should be removed from Zotero's side navigation preferences.
+{
+  let order = "info,glossa-chat,notes,legacy-glossa-chat,custom-chat";
+  let writes = 0;
+  const staged = [];
+  const sidebar = await load(
+    "src/modules/sidebar.ts",
+    {
+      "../../package.json": { config: { addonRef: "glossa" } },
+      "./workspace": {
+        workspace: {
+          addContextFromReader(...args) {
+            staged.push(args);
+            return true;
+          },
+        },
+      },
+    },
+    {
+      Zotero: {
+        Prefs: {
+          get: () => order,
+          set: (name, value) => {
+            assert.equal(name, "sidenav.order");
+            order = value;
+            writes++;
+          },
+        },
+      },
+    },
+  );
+  sidebar.registerSidebar();
+  sidebar.registerSidebar();
+  assert.equal(order, "info,notes,custom-chat");
+  assert.equal(writes, 1);
+  const args = [
+    { key: "1/PAPER" },
+    { kind: "text", text: "passage" },
+    { itemID: 42 },
+  ];
+  assert.equal(sidebar.addContextToChat(...args), true);
+  assert.deepEqual(staged, [args]);
 }
-const doc = new Node();
-const details = new Node();
-const scroller = new Node();
-scroller.clientHeight = 700;
-scroller.scrollTop = 280;
-const section = new Node();
-const host = new Node();
-host.parentElement = scroller;
-host.dataset = { pane: "glossa-chat" };
-host.querySelector = () => section;
-const body = new Node();
-body.closest = (tag) => (tag === "item-details" ? details : host);
-const root = new Node();
-let resize;
-let disconnected = false;
-const win = {
-  document: doc,
-  ResizeObserver: class {
-    constructor(callback) {
-      resize = callback;
-    }
-    observe() {}
-    disconnect() {
-      disconnected = true;
-    }
-  },
-};
-const { attachSidebarViewport } = await load("src/modules/sidebarViewport.ts");
-const viewport = attachSidebarViewport(win, body, root);
-assert.equal(scroller.classList.contains("glossa-pane-viewport"), false);
-function nav(pane, container = details, type = "click", key) {
-  const button = {
-    closest: () => ({ container }),
-    getAttribute: (name) => (name === "data-pane" ? pane : null),
-  };
-  doc.listeners.get(type)({
-    type,
-    key,
-    button: 0,
-    target: { closest: () => button },
-  });
-}
-nav("glossa-chat");
-assert.equal(details.classList.contains("glossa-workspace-active"), true);
-assert.equal(scroller.scrollTop, 0);
-assert.equal(root.style.height, "700px");
-assert.equal(section.open, true);
-nav("info", {});
-assert.equal(details.classList.contains("glossa-workspace-active"), true);
-nav("info");
-assert.equal(details.classList.contains("glossa-workspace-active"), false);
-assert.equal(scroller.classList.contains("glossa-pane-viewport"), false);
-nav("glossa-chat", details, "keydown", "Enter");
-assert.equal(details.classList.contains("glossa-workspace-active"), true);
-scroller.clientHeight = 510;
-resize();
-assert.equal(root.style.height, "510px");
-viewport.dispose();
-assert.equal(details.classList.contains("glossa-workspace-active"), false);
-assert.equal(doc.listeners.size, 0);
-assert.equal(root.listeners.size, 0);
-assert.equal(root.style.height, undefined);
-assert.equal(disconnected, true);
-viewport.activate();
 
 // ---- B01, B03, B04, A03 regressions on ConversationStore & Runner ----
 {
@@ -786,7 +845,9 @@ viewport.activate();
     build: async () => ({ prompt: "Write", compact: "Write" }),
   });
   await new Promise((r) => setTimeout(r, 15));
-  // Wrong batchId must be ignored
+  // Missing or stale batch IDs must never affect the current approval.
+  batchRunner.submitApproval(["wrong"]);
+  batchRunner.rejectApproval("");
   batchRunner.submitApproval(["wrong"], "batch-stale-01");
   assert.equal(approvalDecision, undefined);
   // Matching batchId resolves
@@ -797,7 +858,128 @@ viewport.activate();
     approvedIds: ["ok-1"],
   });
 }
-assert.equal(details.classList.contains("glossa-workspace-active"), false);
+
+// ---- v0.4.1 Atomic config & profile secret switching (rollback on failure) ----
+{
+  const prefMap = new Map([
+    ["api.url", "https://old.example.com"],
+    ["api.model", "old-model"],
+    ["profiles.active", "prof-old"],
+  ]);
+  const loginMap = new Map([
+    ["api.key", "sk-old-api"],
+    ["embed.key", "sk-old-embed"],
+    ["profile:prof-new:api", "sk-new-api"],
+    ["profile:prof-new:embed", "sk-new-embed"],
+  ]);
+  let lockReads = false;
+  let failEmbedWrite = false;
+  const secretsMod = await load(
+    "src/utils/secrets.ts",
+    {
+      "../../package.json": {
+        config: {
+          addonRef: "glossa",
+          addonName: "Glossa",
+          prefsPrefix: "extensions.zotero.glossa",
+        },
+      },
+    },
+    {
+      Components: {
+        Constructor: () =>
+          function (_o, _f, _r, username, password) {
+            return { username, password };
+          },
+      },
+      Services: {
+        logins: {
+          initializationPromise: Promise.resolve(),
+          findLogins: () => {
+            if (lockReads) throw new Error("Primary password prompt cancelled");
+            return [...loginMap.entries()].map(([username, password]) => ({
+              username,
+              password,
+            }));
+          },
+          removeLogin: (l) => loginMap.delete(l.username),
+          modifyLogin: (_old, next) => {
+            if (failEmbedWrite && next.username === "embed.key") {
+              throw new Error("Login store write failed");
+            }
+            loginMap.set(next.username, next.password);
+          },
+          addLoginAsync: async (next) => {
+            if (failEmbedWrite && next.username === "embed.key") {
+              throw new Error("Login store write failed");
+            }
+            loginMap.set(next.username, next.password);
+          },
+        },
+      },
+      Zotero: { Prefs: { get: () => undefined, clear: () => {} } },
+      ztoolkit: { log: () => {} },
+    },
+  );
+  const configMod = await load("src/utils/config.ts");
+  prefMap.set(
+    "profiles",
+    JSON.stringify([
+      {
+        id: "prof-new",
+        name: "New",
+        config: {
+          ...configMod.DEFAULT_CONFIG,
+          url: "https://new.example.com",
+          model: "new-model",
+        },
+      },
+    ]),
+  );
+  const settingsMod = await load("src/modules/settings.ts", {
+    "../utils/prefs": {
+      getPref: (k) => prefMap.get(k),
+      setPref: (k, v) => prefMap.set(k, v),
+    },
+    "../utils/secrets": secretsMod,
+    "../utils/config": configMod,
+  });
+
+  // 1. Cancelled primary password prompt aborts applyProfile without touching URL or active keys
+  lockReads = true;
+  await assert.rejects(() => settingsMod.applyProfile("prof-new"), /cancelled/);
+  assert.equal(prefMap.get("api.url"), "https://old.example.com");
+  assert.equal(prefMap.get("profiles.active"), "prof-old");
+  assert.equal(loginMap.get("api.key"), "sk-old-api");
+  lockReads = false;
+
+  // 2. Second secret write failure rolls back first secret and leaves URL/active profile untouched
+  failEmbedWrite = true;
+  await assert.rejects(
+    () => settingsMod.applyProfile("prof-new"),
+    /write failed/,
+  );
+  assert.equal(
+    loginMap.get("api.key"),
+    "sk-old-api",
+    "api.key must roll back to old value when embed.key fails",
+  );
+  assert.equal(loginMap.get("embed.key"), "sk-old-embed");
+  assert.equal(
+    prefMap.get("api.url"),
+    "https://old.example.com",
+    "api.url must not advance when credential update fails",
+  );
+  assert.equal(prefMap.get("profiles.active"), "prof-old");
+  failEmbedWrite = false;
+
+  // 3. Clean switch commits both keys, URL, and active profile together
+  await settingsMod.applyProfile("prof-new");
+  assert.equal(loginMap.get("api.key"), "sk-new-api");
+  assert.equal(loginMap.get("embed.key"), "sk-new-embed");
+  assert.equal(prefMap.get("api.url"), "https://new.example.com");
+  assert.equal(prefMap.get("profiles.active"), "prof-new");
+}
 console.log(
-  "Sidebar activation, keyboard navigation, resize, and cleanup passed",
+  "Global dock handoff, legacy cleanup, save coalescing and approval routing passed",
 );

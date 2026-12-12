@@ -39,7 +39,7 @@ Builds before 0.2.18 pointed at a placeholder repository address, so they cannot
 - API keys: Zotero's login manager (`logins.json`, encrypted with the profile's `key4.db`), never in `prefs.js`.
 - Conversations, glossary and translation board: plain local JSON under `<Zotero data directory>/glossa/`; they are not Zotero notes and do not sync.
 - Local MCP server & semantic index (0.3.0): disabled by default; when enabled in **Settings → Glossa → MCP server**, binds strictly to `127.0.0.1` (default port `23121`) with `Host`/`Origin` DNS-rebinding checks and never exposes API keys. All write groups default to off, and permanent deletion is never allowed. Optional library-wide semantic indexes are stored locally under `<Zotero data directory>/glossa/semantic/` using your configured Embedding provider.
-- Prompts and document context leave your machine only to the model provider you configured.
+- Chat and embedding requests send prompts or document excerpts to the providers you configure. If you enable MCP, local clients can also read tool results. Their own settings determine whether they forward that data to third parties.
 - PDF bodies: after you configure **PaddleOCR** or **MinerU** in **Settings → Glossa → Paper body**, manual conversion and automatic conversion upload PDFs to the selected service according to your settings; there is no separate upload-permission dialog. API keys are kept in Zotero's login manager as `markdown.cloud.token` and `markdown.mineru.token`. Prepared Markdown attachments and their images use Zotero's native attachment synchronization, including WebDAV; conversations, glossary and board remain local. Glossa adds no server or telemetry. Cancelling a request does not necessarily cancel a job the service already accepted.
 - No telemetry, no license server, no encrypted payloads.
 
@@ -53,12 +53,11 @@ Zotero 7, 8, 9 and 10 (`strict_min_version` 7.0, `strict_max_version` 10.*). Any
 - **Persistent global dock & WYSIWYG cross-paper grounding (0.4.0)**: a unified, resizable Glossa dock sits cleanly beside Zotero's native right sidebar across both the main library and PDF reader tabs—switching tabs never interrupts an active conversation. Pin multiple papers, collections, or libraries via `+ Scope`; each turn records its exact `<turn_context>` anchor and clickable source badge so cross-paper follow-ups stay accurate without silent auto-linking.
 - **Live Context Occupancy & Context Inspector (0.4.0)**: a compact token pill in the composer tracks live API `usage` (or local estimates) and expands into a full per-turn breakdown of system prompt, tool schema costs, history window trimming, staged drafts, and multi-round tool payloads.
 - **Built-in local MCP server (0.3.0 / 0.4.0)**: connect external AI agents (Antigravity, Claude Desktop / Code, Cursor, Gemini CLI, Cherry Studio, etc.) directly to Zotero and Glossa over local Streamable HTTP (`http://127.0.0.1:23121/mcp`) with zero external processes or native binaries. Includes 36 orthogonal tools covering library/fulltext/annotation search, batch reference matching (`references_match`), intra-paper Markdown/PDF search (`body_search`), collections, CSL/BibTeX export, double-gated write operations (off by default, trash-only), Glossa-exclusive paginated Markdown outlines, native MCP multimodal figure/table images (`blocks.json`), OCR queue control, saved sessions/glossary/board access, and local library-wide semantic search reusing Glossa's Embedding config. Configure and copy ready-to-paste client snippets in **Settings → Glossa → MCP server**.
-- **Item pane chat**: a Glossa section in the item pane, in the library and next to every open PDF (Zotero's official `ItemPaneManager` API)
-- **Floating chat** (`Ctrl+/`, also inside the PDF reader); both views share the item's sessions and stream the same answer
+- **Keyboard shortcut**: `Ctrl+/` toggles the same Glossa dock in the library and PDF reader. It replaces the former item-pane section and floating chat.
 - **Session history**: a full-height history view with search and recent chats for the current paper; create, switch, rename, delete, or save a conversation as a Zotero note
-- **Focused sidebar & multi-context workbench**: select Glossa in the side navigation for a full-height workspace where you can stage multiple PDF text excerpts, full paragraphs, figures (with image thumbnails), tables and display equations together before asking. When items are staged, Glossa sends strictly your selected context unless you toggle **+ Search full paper**; with no staged items, **Use current paper** switches between paper-grounded Q&A and plain chat.
+- **Multi-context workbench**: stage PDF excerpts, full paragraphs, figures, tables and equations together in the dock. In direct chat, **+ Search full paper** can supplement staged excerpts with retrieved passages. With no staged excerpts, **Use current paper** switches between paper-grounded Q&A and plain chat. Agent mode may retrieve additional material via tools.
 - **Sticky-note board & clean cards**: every answer card supports copy, **Add to board**, **Delete**, and compact header toggles for **Thinking** and **Context**; pinned notes live in a sticky-note tab pinned at the top of the workspace and can be added back into chat with one click.
-- **Conversations saved** as plain JSON under `<Zotero data directory>/glossa/conversations/`, one file per item; deleted with the item.
+- **Conversation storage**: the dock saves its global sessions in `<Zotero data directory>/glossa/conversations/ws_global.json`. Legacy paper-specific files remain separate. Deleting a paper removes its legacy file, not shared global conversations. If loading or saving fails, check the file and directory permissions, then use **Retry** before closing Zotero.
 - **Integrated selection popup & hover overlay**: `Translate`, `Full` (complete paragraph), `Add to chat` and the glossary button dock beside Zotero's highlight colors. Translations stream inline inside the popup and can be saved directly as native Zotero highlight annotations. Hovering recognized figures, tables or display equations offers 1-click **Add to chat** and **Annotate**.
 - **Three multimodal protocols**: OpenAI Chat Completions, OpenAI Responses and Anthropic Messages with vision image support and automatic text-only fallback.
 - **Settings**: provider presets, Base/Full URL, live model list fetched from the provider (or direct model input), temperature / max tokens / reasoning effort toggles, system prompt, extra request params (JSON), and dedicated Agent settings.
@@ -68,12 +67,12 @@ Zotero 7, 8, 9 and 10 (`strict_min_version` 7.0, `strict_max_version` 10.*). Any
 - **Translation board**: every translation card has an **Add to board** button. The collapsible board at the top of the Glossa pane collects up to 50 translations across all items (each with its source text), and can copy an entry, remove one, show the original text, or jump back to the source item or PDF; **Clear** empties it after a confirmation. It is a local scratch board saved in `<Zotero data directory>/glossa/board.json` and survives a restart. It is not a Zotero note and does not sync.
 - **Delete a translation**: every committed translation card has a **Delete** action. After confirmation it removes that translation together with the question that produced it; a copy already added to the translation board is kept.
 - **Markdown bodies (0.2.19 / 0.3.1)**: convert PDFs with **PaddleOCR** or **MinerU** and test the selected connection in settings. Results are real Zotero Markdown child attachments titled **[Glossa] Body · <PDF filename>**; a standalone PDF gets a related attachment in the same library and collections. The readable `.md` file, its images, and its layout position map (`glossa-blocks.json`) are stored flat in that Markdown attachment's own storage directory using relative links, so Zotero / WebDAV native synchronization restores the complete body, figure/table hover overlays, selection alignment, and MCP `body_blocks` across devices without re-converting (existing pre-0.3.1 caches are backfilled automatically at zero cost). Chat and retrieval prefer the prepared body for the matching source PDF, with raw PDF text as fallback. Early experimental `glossa-body.md`, `glossa-meta.json` and strictly named `glossa-asset-…` leftovers are automatically cleaned from PDF storage directories without touching the PDFs or other user files.
-- **Compact body workflow**: item and collection context menus offer only **Convert body to Markdown** and **Delete body Markdown**; convert again to refresh a body. The **Background tasks** icon in the Glossa header opens a compact popover with live progress, cancel, retry, open attachment and clear finished tasks. Two settings cards cover **Parser service** and **Automation and reading**, including automatic conversion of newly imported PDFs and preferred Markdown reading. PaddleOCR, MinerU and cross-device WebDAV sync have been successfully tested with real documents.
+- **Body workflow**: use **Convert body to Markdown** or **Delete body Markdown** in the item or collection menu. Deleting the generated attachment moves it to Zotero Trash and keeps the PDF. Back up manual edits before reconverting: manual conversion can overwrite them. Open **Background tasks** in the library toolbar to check progress, cancel, retry, open an attachment or clear finished tasks. After a restart, Glossa only resumes a submitted job if the source PDF and parser settings can be verified. Older jobs without this information require a manual retry, which may incur another charge.
 - **Research actions**: Evidence audit, Method map, Precise translation, Next questions — editable; templates only substitute `{{input}}` `{{selection}}` `{{abstract}}` `{{title}}` `{{authors}}` `{{year}}` `{{related}}` `{{fulltext}}`
 - Retrieval via embeddings with keyword fallback; chunks and vectors cached per PDF
 - API keys stored in Zotero's login manager, never in `prefs.js`
 
-Existing single-conversation files migrate automatically. An untouched `.v1.bak` backup is kept alongside each migrated file before it is updated. New conversation starts a separate session without deleting history. Source navigation and annotation helpers are planned.
+Existing single-conversation files migrate automatically. An untouched `.v1.bak` backup is kept alongside each migrated file before it is updated. New conversation starts a separate session without deleting history.
 
 ## Install for development
 
@@ -88,7 +87,7 @@ Keys go to the login manager (`logins.json`, encrypted with the profile's `key4.
 
 Every production XPI includes the full AGPL license and a `source/` directory with the TypeScript, build script, configuration, dependency lockfile and documentation. To rebuild from an XPI, extract it, put its runtime files in an `addon/` directory, copy the contents of `source/` next to `addon/`, then run `npm ci && npm run build` from that parent directory. The generated `addon/source/` directory is ignored by Git and rebuilt on each run. Release tags should point to the same commit used to build the XPI.
 
-`npm run check` runs the Node verification suite across pure helpers, session persistence, PDF layout and multi-paragraph detection, selection popup, glossary and collaborative translation, translation board, locale consistency, and PaddleOCR / MinerU Markdown pipelines with mocked Zotero services; `npm run lint:check` must pass before a release.
+`npm run check` runs the Node verification suite across pure helpers, session persistence, PDF layout and multi-paragraph detection, selection popup, glossary and collaborative translation, translation board, locale consistency, and PaddleOCR / MinerU Markdown pipelines, MCP tools, semantic indexing and Agent approvals with mocked Zotero services; `npm run lint:check` must pass before a release.
 
 ## Command tags
 
@@ -123,14 +122,14 @@ See [PRINCIPLES.md](PRINCIPLES.md).
 - 没有付费墙、没有 `pro-entry.enc`、没有设备数限制。
 - 仓库源码就是 xpi 源码。
 - 命令标签只做 `{{变量}}` 替换，**不执行用户 JS**。
-- 条目面板里有 Glossa 对话区（文库和 PDF 阅读器右侧都有），对话按条目保存为 JSON 文件。
+- 在文库和 PDF 阅读器中按 `Ctrl+/` 切换同一个全局停靠栏。新会话保存在 `glossa/conversations/ws_global.json`；旧的单篇会话仍单独保存。删除文献只会移除其旧单篇会话文件，不会删除全局会话。读写失败时，请检查目录权限和会话文件，在关闭 Zotero 前点击「重试」。
 - 支持 OpenAI Chat、OpenAI Responses、Anthropic Messages 三种协议，可保存多个配置档并一键测试。
 - 双模型协同翻译：默认快译保持不变，仍使用当前模型。协同翻译先用一个已保存的配置档初译，再用第二个配置档审校，因此分两阶段调用、耗时与费用更高；长文本分块时可能产生更多请求。原文及初稿会发送到所选的这两个服务。已完成的译文可单独点「审校此译文」，此时只调用审校配置，且要求该条记录保留了完整原文（旧记录与原文已截断的译文不可审校）。两个配置档需预先在设置中保存；所选配置只作用于这次翻译，不会切换当前聊天设置。
 - 个人术语库：在 PDF 划词弹窗里直接加入原词与译法；点聊天头部的「术语库」入口，或在 Glossa 设置页点「管理术语库…」，都可以搜索、修改、删除。它是一份独立的本地记录，保存在自己的文件中（`<Zotero 数据目录>/glossa/glossary.json`），与设置和配置档分开。匹配在本地完成，只有命中本次翻译原文的词条会随该次翻译请求发送，不会发送整库，也不额外调用接口。词条是参考而非保证：模型可能不遵循个别条目，词库很大时本地匹配会有少量开销。没有分类，不支持导入导出或订阅。
 - 翻译看板：每张译文卡片都有「加入看板」按钮。Glossa 面板顶部的可折叠看板会跨文献收集最多 50 条译文（连同原文），可复制、单条移除、展开查看原文、点击来源标题跳回文献或 PDF；「清空」需确认后才会清空。内容保存在本地 `<Zotero 数据目录>/glossa/board.json`，重启 Zotero 后仍在；它不是 Zotero 笔记，也不同步。
 - 删除译文：每张已完成的译文卡片都有「删除」按钮。确认后会删除该条译文以及产生它的问题；已加入看板的副本会保留。
 - Markdown 正文（0.2.19 / 0.3.1）：支持 **PaddleOCR** 和 **MinerU** 双服务商，可在设置中测试连接。结果保存为真实的 Zotero Markdown 子附件，标题为 **[Glossa] Body · <PDF文件名>**；独立 PDF 则创建同库、同分类的关联附件。可读的 `.md` 主文件、图片与版面位置地图（`glossa-blocks.json`）一并平铺在该 Markdown 附件自己的存储目录中，使用相对链接，随 Zotero / WebDAV 原生附件同步跨设备完整恢复正文、图表悬浮层、选区对齐与 MCP `body_blocks` 读图能力，无需在新设备重新转换（旧版本本地缓存会在启动时零成本自动回填）。对话和检索优先读取与源 PDF 精准匹配的正文，缺失时回退到 PDF 文本。早期实验版本遗留在 PDF 目录内的 `glossa-body.md`、`glossa-meta.json` 和严格匹配的 `glossa-asset-…` 文件会自动清理，不触碰 PDF 或其他用户文件。
-- 极简正文工作流：条目和分类右键菜单保留「转换正文 Markdown」与「删除正文 Markdown」，再次转换即可更新正文。主文献库工具栏中的「后台任务」图标打开浮层，提供实时进度、取消、重试、打开附件和清除已完成操作。转换产物同时保存统一页面位置地图，支持公式/段落对齐与多模态图表识别。
+- 正文工作流：在条目或分类的右键菜单选择「转换正文 Markdown」或「删除正文 Markdown」。删除时只将生成的正文附件移入 Zotero 回收站，保留 PDF。手动重新转换可能覆盖自行编辑的内容，请先备份。主文献库工具栏的「后台任务」可查看进度、取消、重试、打开附件和清除已完成记录。重启后只自动恢复能核实原 PDF 与解析设置的已提交任务；缺少校验信息的旧任务需手动重试，可能再次计费。
 - **内置 Zotero 科研 Agent（0.4.0）**：在输入框一键切换 **Agent** 模式，支持 OpenAI Responses、Anthropic Messages 与 OpenAI Chat 三协议多步流式工具调用（可单独指定 Agent 配置档与最大步数）。可在 Zotero 内直接完成全文主题检索归纳（`body_search`/`body_get`/`body_blocks` 读图）、参考文献批量查库比对（`references_match`）、库内相似文献语义/全文发现，以及受控写库（所有写操作均先以结构化卡片内联预览并逐项确认）。回答中的页码引用自动绑定源文献，切换标签页后仍精准跳回原 PDF 对应页。
 - **全局持久 Agent 停靠栏与跨文献「所见即所得」上下文（0.4.0）**：在 Zotero 主界面与各 PDF 阅读页间共享同一个可拖拽宽度的右侧停靠工作区，切换文献或返回主界面均不打断对话。支持通过「+ 范围」同时固定多篇文献、多个分类或多个文库；每轮对话记录不可变上下文锚点与来源标签，跨文献追问不串台、不越权自动关联。
 - **实时上下文占用与明细面板（0.4.0）**：输入框实时显示当前上下文 token 占用（优先展示服务商返回 `usage`），点击可展开查看系统提示词、工具声明、历史窗口裁剪、当前草稿以及每一轮对话/每次工具调用的详细构成。
@@ -138,7 +137,7 @@ See [PRINCIPLES.md](PRINCIPLES.md).
 - 使用你自己的 API Key（支持 OpenAI Chat / Responses 与 Anthropic 协议，兼容视觉多模态并自动文本降级）。密钥存放在 Zotero 登录管理器里，不写入 `prefs.js`。
 - 每篇文献可保留多个会话；每条回答卡片都支持复制、加入看板、删除，以及卡片右上角按需展开「思考」与「上下文」。看板以暖色便利贴样式贴在会话区顶部，支持 Markdown 渲染与一键重新加入会话。
 - 划词弹窗将「翻译」「整段」「加入会话」和术语库按钮直接并排在 Zotero 高亮色块右侧：译文在弹框内直接流式显示，支持审校模型精译并一键保存为 Zotero 原生高亮批注；悬停在已识别的图、表、公式上可一键「加入会话」或「一键批注」。
-- 多上下文会话工作台：支持连续添加多段文字、多张图表与公式统一提问，默认严格只发送你选中的上下文，需要时可手动点亮「+ 附带全文检索」。
+- 多上下文会话工作台：支持连续添加多段文字、多张图表与公式统一提问。直接对话可用「+ 附带全文检索」补充摘录；Agent 模式还可以通过工具检索其他资料。
 - 旧版记录自动迁移，原文件保留为同目录下的 `.v1.bak` 备份。
 
 ### 安装与更新
@@ -154,7 +153,7 @@ See [PRINCIPLES.md](PRINCIPLES.md).
 - 密钥存放在 Zotero 登录管理器，不写入 `prefs.js`。
 - 会话、术语库与翻译看板都是本地 JSON（`<Zotero 数据目录>/glossa/`），不是 Zotero 笔记，也不同步。
 - 本地 MCP 服务与语义索引（0.3.0）：默认关闭；开启后仅绑定 `127.0.0.1` 回环地址并校验 `Host`/`Origin` 防 DNS Rebinding，永不暴露 API Key；写入分组默认全部关闭且禁止永久删除。可选的全库语义向量索引保存在本地 `<Zotero 数据目录>/glossa/semantic/`，按 Embedding 模型分桶隔离。
-- 提示词与文献内容只会发送给你自己配置的模型服务商。
+- 对话和向量检索按你的配置向模型服务商发送问题或文献片段。开启 MCP 后，本地客户端也可读取工具返回的资料；客户端是否转发给第三方取决于其自身设置。
 - PDF 正文：在「设置 → Glossa → 论文正文」配置 **PaddleOCR** 或 **MinerU** 后，手动转换及自动转换按设置将 PDF 上传到所选服务，无需另行授权弹窗。API Key 存于 Zotero 登录管理器的 `markdown.cloud.token` 与 `markdown.mineru.token`。生成的 Markdown 附件及图片随 Zotero 原生附件同步（包括 WebDAV）；会话、术语库与看板仍保留在本地。Glossa 不增加服务器或遥测；取消请求不保证撤销服务端已接受的任务。
 - 没有遥测、没有授权服务器、没有加密模块。
 

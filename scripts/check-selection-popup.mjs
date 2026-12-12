@@ -1,4 +1,4 @@
-/* global URL, console */
+/* global URL, console, Event, EventTarget */
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
@@ -135,6 +135,7 @@ function harness(extract, options = {}) {
   };
   const attachment = { id: 2, libraryID: 1, parentItem: target.item };
   const doc = {
+    defaultView: new EventTarget(),
     createElement: (tag) => {
       const el = new Element(tag);
       elements.push(el);
@@ -832,6 +833,52 @@ await mdHarness.addToChat.fire("click");
 assert.equal(mdHarness.addedContexts.length, 1);
 assert.equal(mdHarness.addedContexts[0].item.text, mdSelection);
 
+// Selection replacement is local to the reader document, even when React
+// has not removed the previous holder yet. Shutdown cancels all live streams.
+for (const reason of ["replace", "unload", "shutdown"]) {
+  const gate = deferred();
+  let cancellations = 0;
+  const first = harness(() => undefined, {
+    streamPopupTranslation: ({ onCancelReady }) => {
+      onCancelReady(() => {
+        cancellations++;
+        gate.resolve({ ok: false, aborted: true });
+      });
+      return gate.promise;
+    },
+  });
+  const doc = first.reader._iframeWindow.document;
+  const open = (document) =>
+    first.callbacks.renderTextSelectionPopup({
+      doc: document,
+      reader: first.reader,
+      params: { annotation: { text: "new selection" } },
+      append() {},
+    });
+  const sending = first.send.fire("click");
+  await settle();
+  assert.equal(first.popupTranslations.length, 1);
+  open({ ...doc, defaultView: new EventTarget() });
+  assert.equal(
+    cancellations,
+    0,
+    "another document must not interrupt translation",
+  );
+  if (reason === "replace") open(doc);
+  if (reason === "unload") doc.defaultView.dispatchEvent(new Event("unload"));
+  if (reason === "shutdown") first.exports.unregisterSelectionPopup();
+  assert.equal(cancellations, 1, reason);
+  await sending;
+  await first.send.fire("click");
+  assert.equal(
+    first.popupTranslations.length,
+    1,
+    "disposed actions stay inert",
+  );
+  if (reason !== "shutdown") first.exports.unregisterSelectionPopup();
+  assert.equal(cancellations, 1);
+}
+
 // Inline translation drawer inside Zotero's selection popup:
 // translates in place without a second window, supports copy, review (with
 // draft retention on error), saving as a native Zotero highlight annotation,
@@ -1204,7 +1251,10 @@ assert.equal(emptyHeaderEls.length, 0);
     require: (name) => {
       const map = {
         "../pdfLayout": { getPdfPageViewBox: async () => [0, 0, 600, 800] },
-        "./journal": { readBytes: async () => undefined },
+        "./journal": {
+          fileStat: async () => undefined,
+          readBytes: async () => undefined,
+        },
         "./paddleAssets": { sniffImageMime: () => "image/png" },
         "./queue": { getStateForPDF: () => undefined },
         "./readerAlign": {},

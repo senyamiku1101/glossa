@@ -2658,6 +2658,7 @@ const mcpProtocolMod = await loadCjs("src/utils/mcpProtocol.ts");
   let writeExecCalls = [];
   let approvalBatches = [];
   let llmStep = 0;
+  let secondWriteId = "w2";
   const rWrite = await loadCjs(
     "src/modules/agent/runner.ts",
     {
@@ -2684,12 +2685,12 @@ const mcpProtocolMod = await loadCjs("src/utils/mcpProtocol.ts");
                   }),
                 },
                 {
-                  callId: "w2",
+                  callId: secondWriteId,
                   name: "tags_update",
                   arguments: JSON.stringify({
                     action: "add",
                     itemKeys: ["A1"],
-                    tags: ["Aero"],
+                    tags: [secondWriteId === "w2" ? "Aero" : "Other"],
                     libraryID: 1,
                   }),
                 },
@@ -2741,28 +2742,39 @@ const mcpProtocolMod = await loadCjs("src/utils/mcpProtocol.ts");
     },
     { ztoolkit: { log: () => {} } },
   );
-  const writeOut = await rWrite.runAgentTurn({
-    config: {
-      ...configMod.DEFAULT_CONFIG,
-      protocol: "openai-responses",
-      keys: { api: "sk-test", embed: "" },
-    },
-    target: { key: "ws:global", label: "Global" },
-    turns: [],
-    userPrompt: "Tag A1",
-    requestApproval: async (batch) => {
-      approvalBatches.push(batch);
-      return {
-        cancelled: false,
-        approvedIds: batch.items.map((it) => it.callId),
-      };
-    },
-    onDelta: () => {},
-    onResetText: () => {},
-    onStepsChange: () => {},
-    onCancelReady: () => {},
-    isStopped: () => false,
-  });
+  const runWrites = () =>
+    rWrite.runAgentTurn({
+      config: {
+        ...configMod.DEFAULT_CONFIG,
+        protocol: "openai-responses",
+        keys: { api: "sk-test", embed: "" },
+      },
+      target: { key: "ws:global", label: "Global" },
+      turns: [],
+      userPrompt: "Tag A1",
+      requestApproval: async (batch) => {
+        approvalBatches.push(batch);
+        return {
+          cancelled: false,
+          approvedIds: batch.items.map((it) => it.callId),
+        };
+      },
+      onDelta: () => {},
+      onResetText: () => {},
+      onStepsChange: () => {},
+      onCancelReady: () => {},
+      isStopped: () => false,
+    });
+  for (const invalidId of ["w1", ""]) {
+    secondWriteId = invalidId;
+    llmStep = 0;
+    await assert.rejects(runWrites(), /agent-invalid-tool-ids/);
+    assert.equal(approvalBatches.length, 0);
+    assert.equal(writeExecCalls.length, 0);
+  }
+  secondWriteId = "w2";
+  llmStep = 0;
+  const writeOut = await runWrites();
   assert.equal(approvalBatches.length, 1);
   assert.equal(
     approvalBatches[0].items.length,
@@ -2901,6 +2913,64 @@ const mcpProtocolMod = await loadCjs("src/utils/mcpProtocol.ts");
     [0, 1],
     "Round 1 tool image must be evicted before Round 3 while Round 2 image remains",
   );
+
+  // 6) v0.4.1 Action-level destructive write gating (`body_convert:delete_body`,
+  //    `semantic_index:clear`, `board_write:remove`)
+  assert.equal(
+    agentApproval.isAgentDestructiveCall("body_convert", {
+      action: "enqueue",
+    }),
+    false,
+  );
+  assert.equal(
+    agentApproval.isAgentDestructiveCall("body_convert", {
+      action: "delete_body",
+    }),
+    true,
+  );
+  assert.equal(
+    agentApproval.isAgentDestructiveCall("semantic_index", {
+      action: "index",
+    }),
+    false,
+  );
+  assert.equal(
+    agentApproval.isAgentDestructiveCall("semantic_index", {
+      action: "clear",
+    }),
+    true,
+  );
+  assert.equal(
+    agentApproval.isAgentDestructiveCall("board_write", { action: "add" }),
+    false,
+  );
+  assert.equal(
+    agentApproval.isAgentDestructiveCall("board_write", { action: "remove" }),
+    true,
+  );
+  const filteredBodySchema = agentApproval.filterDestructiveActionsFromSchema(
+    "body_convert",
+    {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["enqueue", "cancel", "retry", "delete_body"],
+        },
+      },
+    },
+    false,
+  );
+  assert.deepEqual(Array.from(filteredBodySchema.properties.action.enum), [
+    "enqueue",
+    "cancel",
+    "retry",
+  ]);
+  const boardRmPreview = agentApproval.buildWriteApprovalPreview(
+    "board_write",
+    { action: "remove", ids: ["c1"] },
+  );
+  assert.equal(boardRmPreview.risk, "destructive");
 }
 
 console.log("check-agent-tools: all assertions passed");

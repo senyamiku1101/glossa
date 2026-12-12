@@ -331,9 +331,6 @@ const writeTools = toolsWriteMod.createWriteTools({
       trashedLog.push(it.key);
     }
   },
-  deleteCollection: async (col) => {
-    await col.eraseTx();
-  },
   resolveIdentifier: async (raw, opts) => {
     if (raw === "bad-id") throw new Error("Unrecognized identifier");
     if (!opts.save) {
@@ -527,7 +524,13 @@ assert.equal((await listTools()).length, 10);
   const cycle = await callTool("collection_update", {
     collectionKey: "COLROOT1",
     parentKey: grandKey,
+    name: "Rejected rename",
   });
+  assert.equal(
+    colRoot.name,
+    "Root",
+    "invalid moves must not mutate the cached collection",
+  );
   assert.equal(cycle.isError, true);
   assert.equal(cycle.payload.error.code, "INVALID_PARAMS");
 
@@ -551,12 +554,28 @@ assert.equal((await listTools()).length, 10);
   assert.ok(txCount > 0);
   assert.equal(colsByKey.get(`1/${grandKey}`).getChildItems(true).length, 1);
 
+  // The collections permission alone never implies permission to trash papers.
+  perms.itemsAndTrash = false;
+  const denied = await callTool("collection_delete", {
+    collectionKey: grandKey,
+    trashItems: true,
+  });
+  assert.equal(denied.payload.error?.code, "PERMISSION_DENIED");
+  assert.equal(paper1.deleted, false);
+  assert.equal(colsByKey.get(`1/${grandKey}`).deleted, false);
+  perms.itemsAndTrash = true;
+
   // Deleting collection with default trashItems=false keeps PAPER001 intact
   const delKeep = await callTool("collection_delete", {
     collectionKey: grandKey,
   });
   assert.equal(delKeep.isError, false);
   assert.equal(delKeep.payload.data.trashedItemCount, 0);
+  assert.equal(
+    colsByKey.get(`1/${grandKey}`)?.deleted,
+    true,
+    "the trashed collection remains recoverable",
+  );
   assert.equal(paper1.deleted, false);
 }
 
@@ -610,6 +629,22 @@ assert.equal((await listTools()).length, 10);
     dryRun: true,
   });
   assert.equal(dry.payload.data.results[0].status, "preview");
+
+  // Intra-batch duplicate identifiers: second equivalent DOI in the same call is skipped as duplicate
+  const sameBatchDup = await callTool("item_import_identifier", {
+    identifiers: [
+      "10.1000/intra-batch-1",
+      "https://doi.org/10.1000/INTRA-BATCH-1",
+    ],
+    duplicates: "skip",
+  });
+  assert.equal(sameBatchDup.isError, false);
+  assert.equal(sameBatchDup.payload.data.results[0].status, "imported");
+  assert.equal(
+    sameBatchDup.payload.data.results[1].status,
+    "duplicate",
+    "Equivalent identifier later in the same batch must be deduplicated immediately",
+  );
 }
 
 // 10. item_trash (safe trash-only, permanent rejected)

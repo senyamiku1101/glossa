@@ -1,5 +1,5 @@
 import { getPref, setPref } from "../utils/prefs";
-import { getSecret, setSecret } from "../utils/secrets";
+import { getSecret, getSecretStrict, setSecretPair } from "../utils/secrets";
 import type { AgentWritePolicy } from "../utils/agentApproval";
 import {
   configEquals,
@@ -50,6 +50,29 @@ export function readKeys(): Keys {
   return { api: getSecret("api.key"), embed: getSecret("embed.key") };
 }
 
+function readKeysStrict(): Keys {
+  return {
+    api: getSecretStrict("api.key"),
+    embed: getSecretStrict("embed.key"),
+  };
+}
+
+let configTransition: Promise<void> = Promise.resolve();
+
+function runConfigTransition<T>(fn: () => Promise<T>): Promise<T> {
+  const next = configTransition.then(fn, fn);
+  configTransition = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+/** Await any in-flight profile/config switch before snapshotting credentials. */
+export function waitForConfigIdle(): Promise<void> {
+  return configTransition;
+}
+
 /**
  * Snapshot taken once per request, so switching profiles mid-stream does
  * not change the endpoint or model of an answer already in flight.
@@ -93,7 +116,7 @@ export function readAgentWritePolicy(): AgentWritePolicy {
   return { enabled, allowDestructive };
 }
 
-export async function writeConfig(config: ChatConfig, keys?: Keys) {
+function writeConfigPrefs(config: ChatConfig) {
   setPref("api.protocol", config.protocol);
   setPref("api.url", config.url);
   setPref("api.urlMode", config.urlMode);
@@ -114,10 +137,18 @@ export async function writeConfig(config: ChatConfig, keys?: Keys) {
   setPref("relatedNumber", config.relatedNumber);
   setPref("chatNumber.enabled", config.chatNumber.enabled);
   setPref("chatNumber", config.chatNumber.value);
-  if (keys) {
-    await setSecret("api.key", keys.api);
-    await setSecret("embed.key", keys.embed);
-  }
+}
+
+export async function writeConfig(config: ChatConfig, keys?: Keys) {
+  return runConfigTransition(async () => {
+    // Commit both credentials atomically BEFORE updating URL/model prefs so a
+    // cancelled primary-password prompt or failed second key never leaves a
+    // new endpoint paired with stale credentials.
+    if (keys) {
+      await setSecretPair(["api.key", keys.api], ["embed.key", keys.embed]);
+    }
+    writeConfigPrefs(config);
+  });
 }
 
 export function getProfiles(): Profile[] {
@@ -135,41 +166,57 @@ export function profileKeys(id: string): Keys {
   };
 }
 
+function profileKeysStrict(id: string): Keys {
+  return {
+    api: getSecretStrict(`profile:${id}:api`),
+    embed: getSecretStrict(`profile:${id}:embed`),
+  };
+}
+
 export function resolveProfile(profile: Profile): ResolvedConfig {
   return { ...profile.config, keys: profileKeys(profile.id) };
 }
 
 async function storeProfileKeys(id: string, keys: Keys) {
-  await setSecret(`profile:${id}:api`, keys.api);
-  await setSecret(`profile:${id}:embed`, keys.embed);
+  await setSecretPair(
+    [`profile:${id}:api`, keys.api],
+    [`profile:${id}:embed`, keys.embed],
+  );
 }
 
 /** Snapshot the current settings under `name`, replacing a same-named one. */
 export async function saveCurrentAs(name: string) {
-  const profiles = getProfiles();
-  const existing = profiles.find((p) => p.name === name);
-  const profile: Profile = {
-    id: existing?.id || Zotero.Utilities.randomString(10),
-    name,
-    config: readConfig(),
-  };
-  if (existing) profiles[profiles.indexOf(existing)] = profile;
-  else profiles.push(profile);
-  await storeProfileKeys(profile.id, readKeys());
-  saveProfiles(profiles);
-  setPref("profiles.active", profile.id);
-  return profile;
+  return runConfigTransition(async () => {
+    const keys = readKeysStrict();
+    const profiles = getProfiles();
+    const existing = profiles.find((p) => p.name === name);
+    const profile: Profile = {
+      id: existing?.id || Zotero.Utilities.randomString(10),
+      name,
+      config: readConfig(),
+    };
+    await storeProfileKeys(profile.id, keys);
+    if (existing) profiles[profiles.indexOf(existing)] = profile;
+    else profiles.push(profile);
+    saveProfiles(profiles);
+    setPref("profiles.active", profile.id);
+    return profile;
+  });
 }
 
 /** "Save here": overwrite an existing profile with the current settings. */
 export async function overwriteProfile(id: string) {
-  const profiles = getProfiles();
-  const target = profiles.find((p) => p.id === id);
-  if (!target) return;
-  target.config = readConfig();
-  await storeProfileKeys(id, readKeys());
-  saveProfiles(profiles);
-  setPref("profiles.active", id);
+  return runConfigTransition(async () => {
+    const profiles = getProfiles();
+    const target = profiles.find((p) => p.id === id);
+    if (!target) return;
+    const keys = readKeysStrict();
+    const nextConfig = readConfig();
+    await storeProfileKeys(id, keys);
+    target.config = nextConfig;
+    saveProfiles(profiles);
+    setPref("profiles.active", id);
+  });
 }
 
 export function renameProfile(id: string, name: string) {
@@ -181,16 +228,24 @@ export function renameProfile(id: string, name: string) {
 }
 
 export async function deleteProfile(id: string) {
-  saveProfiles(getProfiles().filter((p) => p.id !== id));
-  await storeProfileKeys(id, { api: "", embed: "" });
-  if (getPref("profiles.active") === id) setPref("profiles.active", "");
+  return runConfigTransition(async () => {
+    await storeProfileKeys(id, { api: "", embed: "" });
+    saveProfiles(getProfiles().filter((p) => p.id !== id));
+    if (getPref("profiles.active") === id) setPref("profiles.active", "");
+  });
 }
 
 export async function applyProfile(id: string) {
-  const profile = getProfiles().find((p) => p.id === id);
-  if (!profile) return;
-  await writeConfig(profile.config, profileKeys(id));
-  setPref("profiles.active", id);
+  return runConfigTransition(async () => {
+    const profile = getProfiles().find((p) => p.id === id);
+    if (!profile) return;
+    // Read target credentials strictly first so a locked login store aborts
+    // cleanly before touching active secrets or URL/model prefs.
+    const keys = profileKeysStrict(id);
+    await setSecretPair(["api.key", keys.api], ["embed.key", keys.embed]);
+    writeConfigPrefs(profile.config);
+    setPref("profiles.active", id);
+  });
 }
 
 /**

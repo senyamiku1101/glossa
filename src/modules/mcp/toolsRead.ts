@@ -1,5 +1,5 @@
 /**
- * Phase 1 read-only MCP tools (11 orthogonal tools) with clean Glossa naming
+ * Phase 1 read-only MCP tools (12 tools) with clean Glossa naming
  * and Glossa prepared-Markdown-first fulltext reading.
  */
 import {
@@ -262,6 +262,7 @@ async function inspectGlossaBody(
   try {
     const prepared = await deps.findPreparedBody(pdf);
     if (prepared) {
+      if (prepared.fresh === false) return { ready: false, status: "stale" };
       let blockCount: number | undefined;
       let visualBlockCount: number | undefined;
       try {
@@ -834,7 +835,11 @@ export function createReadTools(
       const readOnePdf = async (pdf: Zotero.Item) => {
         if (preferMarkdown) {
           const prepared = await deps.readBodyForContext(pdf);
-          if (prepared && prepared.markdown.trim()) {
+          if (
+            prepared &&
+            prepared.fresh !== false &&
+            prepared.markdown.trim()
+          ) {
             const sliced = sliceMarkdownByPages(
               prepared.markdown,
               pageStart,
@@ -1076,8 +1081,10 @@ export function createReadTools(
           let hasCache = false;
           for (const pdf of pdfs) {
             const prepared = await deps.findPreparedBody(pdf);
-            if (prepared) hasMarkdown = true;
-            else if (await deps.hasZoteroFulltextCache(pdf)) {
+            if (prepared && prepared.fresh !== false) {
+              hasMarkdown = true;
+              break;
+            } else if (await deps.hasZoteroFulltextCache(pdf)) {
               hasCache = true;
             }
           }
@@ -1904,7 +1911,8 @@ export function createReadTools(
             let ready = false;
             for (const pdf of pdfs) {
               try {
-                if (await deps.findPreparedBody(pdf)) {
+                const prepared = await deps.findPreparedBody(pdf);
+                if (prepared && prepared.fresh !== false) {
                   ready = true;
                   break;
                 }
@@ -1976,7 +1984,7 @@ async function searchItemFulltext(
 } | null> {
   for (const pdf of getPdfAttachmentsForItem(item)) {
     const prepared = await deps.readBodyForContext(pdf);
-    if (prepared && prepared.markdown) {
+    if (prepared && prepared.fresh !== false && prepared.markdown.trim()) {
       const hit = extractSnippets(prepared.markdown, query, options);
       if (hit.matchCount > 0) {
         return { source: "glossa-markdown", ...hit };

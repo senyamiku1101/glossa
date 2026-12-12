@@ -36,22 +36,11 @@ type TranslationScope = "selection" | "paragraph";
 type TimerFn = (handler: () => void, ms?: number) => number;
 type ClearTimerFn = (id: number) => void;
 
-const activeInlineCancels = new Set<() => void>();
-const activePopupCleanups = new Set<() => void>();
-
-function cancelActiveInlineTranslations(): void {
-  for (const cancel of [...activeInlineCancels]) {
-    try {
-      cancel();
-    } catch {
-      // Ignore cleanup errors.
-    }
-  }
-  activeInlineCancels.clear();
-}
+// Only a replacement in the same reader document supersedes a popup.
+const activePopupCleanups = new Map<Document, () => void>();
 
 function cleanupActivePopups(): void {
-  for (const cleanup of [...activePopupCleanups]) {
+  for (const cleanup of [...activePopupCleanups.values()]) {
     try {
       cleanup();
     } catch {
@@ -101,7 +90,6 @@ export function registerSelectionPopup() {
 }
 
 export function unregisterSelectionPopup() {
-  cancelActiveInlineTranslations();
   cleanupActivePopups();
   Zotero.Reader.unregisterEventListener("renderTextSelectionPopup", onPopup);
   Zotero.Reader.unregisterEventListener(
@@ -241,8 +229,9 @@ function clampPopupToViewport(popup: HTMLElement, doc: Document): void {
 }
 
 function onPopup(event: PopupEvent) {
-  cancelActiveInlineTranslations();
-  resetExpandedPopups(event.doc);
+  const previous = activePopupCleanups.get(event.doc);
+  if (previous) previous();
+  else resetExpandedPopups(event.doc);
   if (getPref("reader.popup") === false) return;
   const selection = String(event.params.annotation?.text || "").trim();
   if (!selection) return;
@@ -417,7 +406,8 @@ function actionRow(
   let markdownRequest: Promise<AlignedSelection | undefined> | undefined;
   let paragraphReady = false;
   let sending = false;
-  let recognizeRevision = 0;
+  let disposed = false;
+  const isActive = () => !disposed && holder.isConnected;
 
   // Inline translation state
   let inlineRunId = 0;
@@ -432,12 +422,6 @@ function actionRow(
   let inlinePieces: PopupTranslationPiece[] = [];
   let savedAnnotationKey: string | undefined;
   let savingAnnotation = false;
-
-  const cleanupPopup = () => {
-    resetExpandedPopups(doc);
-    activePopupCleanups.delete(cleanupPopup);
-  };
-  activePopupCleanups.add(cleanupPopup);
 
   const updateSendState = () => {
     translateBtn.disabled = sending;
@@ -488,7 +472,7 @@ function actionRow(
     if (inlineRenderTimer !== undefined) return;
     inlineRenderTimer = schedule(() => {
       inlineRenderTimer = undefined;
-      if (holder.isConnected) renderDrawerBodyNow();
+      if (isActive()) renderDrawerBodyNow();
     }, 45);
   };
 
@@ -504,8 +488,22 @@ function actionRow(
     } catch {
       // Ignore abort races.
     }
-    activeInlineCancels.delete(cancelInlineStream);
   };
+
+  const win = doc.defaultView;
+  const cleanupPopup = () => {
+    if (disposed) return;
+    disposed = true;
+    activePopupCleanups.delete(doc);
+    cancelInlineStream();
+    unschedule(inlineCopyTimer);
+    unschedule(inlineSaveTimer);
+    win?.removeEventListener("unload", cleanupPopup);
+    resetExpandedPopups(doc);
+    holder.remove?.();
+  };
+  activePopupCleanups.set(doc, cleanupPopup);
+  win?.addEventListener("unload", cleanupPopup, { once: true });
 
   const attachPopupHost = (): HTMLElement | null => {
     const popup = findSelectionPopup(holder);
@@ -514,7 +512,7 @@ function actionRow(
   };
 
   const dockToolbarIntoColorRow = () => {
-    if (!holder.isConnected) return;
+    if (!isActive()) return;
     const popup = attachPopupHost();
     if (!popup) return;
     const colorRow = findColorRow(popup);
@@ -656,12 +654,11 @@ function actionRow(
     showParagraphFailure(result);
   };
   const recognize = async () => {
-    const revision = ++recognizeRevision;
     paragraphReady = false;
     updateSendState();
     showStatus(getString("selection-paragraph-loading"));
     const result = await paragraph();
-    if (revision !== recognizeRevision) return;
+    if (disposed) return;
     paragraphReady = result.kind === "ready";
     updateSendState();
     if (sending) return;
@@ -674,7 +671,6 @@ function actionRow(
   ) => {
     cancelInlineStream();
     const runId = inlineRunId;
-    activeInlineCancels.add(cancelInlineStream);
     inlineStreaming = true;
     inlineText = "";
     inlineSource = sourceText;
@@ -698,7 +694,7 @@ function actionRow(
           .prompt,
       onDelta: (text) => {
         if (inlineRunId !== runId) return;
-        if (!holder.isConnected) {
+        if (!isActive()) {
           cancelInlineStream();
           return;
         }
@@ -707,7 +703,7 @@ function actionRow(
         syncInlineControls();
       },
       onCancelReady: (cancel) => {
-        if (inlineRunId === runId && holder.isConnected) {
+        if (inlineRunId === runId && isActive()) {
           inlineCancel = cancel;
         } else {
           try {
@@ -717,14 +713,13 @@ function actionRow(
           }
         }
       },
-      stopped: () => inlineRunId !== runId || !holder.isConnected,
+      stopped: () => inlineRunId !== runId || !isActive(),
     });
 
     if (inlineRunId !== runId) return;
     inlineStreaming = false;
     inlineCancel = undefined;
-    activeInlineCancels.delete(cancelInlineStream);
-    if (!holder.isConnected) return;
+    if (!isActive()) return;
 
     if (outcome.ok) {
       inlineText = outcome.text;
@@ -746,12 +741,11 @@ function actionRow(
   };
 
   const runInlineReview = async () => {
-    if (!holder.isConnected || inlineStreaming || !inlinePieces.length) return;
+    if (!isActive() || inlineStreaming || !inlinePieces.length) return;
     const draftText = inlineText;
     const pieces = inlinePieces;
     cancelInlineStream();
     const runId = inlineRunId;
-    activeInlineCancels.add(cancelInlineStream);
     inlineStreaming = true;
     setDrawerError("");
     setDrawerBadge(getString("translate-popup-reviewing"));
@@ -761,7 +755,7 @@ function actionRow(
       pieces,
       onDelta: (text) => {
         if (inlineRunId !== runId || !text) return;
-        if (!holder.isConnected) {
+        if (!isActive()) {
           cancelInlineStream();
           return;
         }
@@ -769,7 +763,7 @@ function actionRow(
         scheduleDrawerRender();
       },
       onCancelReady: (cancel) => {
-        if (inlineRunId === runId && holder.isConnected) {
+        if (inlineRunId === runId && isActive()) {
           inlineCancel = cancel;
         } else {
           try {
@@ -779,14 +773,13 @@ function actionRow(
           }
         }
       },
-      stopped: () => inlineRunId !== runId || !holder.isConnected,
+      stopped: () => inlineRunId !== runId || !isActive(),
     });
 
     if (inlineRunId !== runId) return;
     inlineStreaming = false;
     inlineCancel = undefined;
-    activeInlineCancels.delete(cancelInlineStream);
-    if (!holder.isConnected) return;
+    if (!isActive()) return;
 
     if (outcome.ok) {
       inlineText = outcome.text;
@@ -832,13 +825,13 @@ function actionRow(
 
   // The editor is a real dialog window: it stays up when this popup closes.
   glossaryAdd.addEventListener("click", () => {
-    if (!holder.isConnected) return;
+    if (!isActive()) return;
     void openGlossaryEditor({ source: selection });
   });
 
   // 1. Inline translation directly inside Zotero's selection popup.
   const translateInline = async (requestedScope: TranslationScope) => {
-    if (!holder.isConnected) return;
+    if (!isActive()) return;
     if (sending || (requestedScope === "paragraph" && !paragraphReady)) {
       updateSendState();
       return;
@@ -851,13 +844,13 @@ function actionRow(
       let input = selection;
       if (requestedScope === "selection") {
         const aligned = await markdownAligned();
-        if (!holder.isConnected) return;
+        if (!isActive()) return;
         if (aligned?.kind === "matched" && aligned.selectionEnhanced) {
           input = aligned.selectionText;
         }
       } else {
         const result = await paragraph();
-        if (!holder.isConnected) return;
+        if (!isActive()) return;
         if (result.kind !== "ready") {
           showParagraphResult(result);
           return;
@@ -868,7 +861,7 @@ function actionRow(
       await runInlineTranslation(input, requestedScope);
     } catch (error) {
       ztoolkit.log("[Glossa] inline translation failed", error);
-      if (holder.isConnected) {
+      if (isActive()) {
         expandDrawerForReading();
         setDrawerError(getString("translate-popup-empty"));
       }
@@ -882,13 +875,13 @@ function actionRow(
 
   // 2. Add clean selection to Glossa's multi-context workbench & focus pane.
   const addSelectionToChat = async () => {
-    if (!holder.isConnected || sending) return;
+    if (!isActive() || sending) return;
     sending = true;
     updateSendState();
     try {
       let input = selection;
       const aligned = await markdownAligned();
-      if (!holder.isConnected) return;
+      if (!isActive()) return;
       if (aligned?.kind === "matched" && aligned.selectionEnhanced) {
         input = aligned.selectionText;
       }
@@ -908,7 +901,7 @@ function actionRow(
   };
 
   saveAnnBtn.addEventListener("click", async () => {
-    if (!holder.isConnected || inlineStreaming || savingAnnotation) return;
+    if (!isActive() || inlineStreaming || savingAnnotation) return;
     const text = inlineText.trim();
     if (!text) return;
     savingAnnotation = true;
@@ -925,7 +918,7 @@ function actionRow(
         sortIndex: annotation.sortIndex,
         existingKey: savedAnnotationKey,
       });
-      if (!holder.isConnected) return;
+      if (!isActive()) return;
       if (outcome.ok) {
         savedAnnotationKey = outcome.key;
         saveAnnBtn.textContent = getString(
@@ -936,7 +929,7 @@ function actionRow(
         saveAnnBtn.classList?.add("glossa-saved");
         unschedule(inlineSaveTimer);
         inlineSaveTimer = schedule(() => {
-          if (!holder.isConnected) return;
+          if (!isActive()) return;
           saveAnnBtn.textContent = getString("translate-popup-save-annotation");
           saveAnnBtn.classList?.remove("glossa-saved");
         }, 1800);
@@ -951,7 +944,7 @@ function actionRow(
       }
     } finally {
       savingAnnotation = false;
-      if (holder.isConnected) syncInlineControls();
+      if (isActive()) syncInlineControls();
     }
   });
 
@@ -970,7 +963,7 @@ function actionRow(
   });
 
   drawerChatBtn.addEventListener("click", () => {
-    if (!holder.isConnected) return;
+    if (!isActive()) return;
     addContextToChat(
       target,
       {
@@ -998,7 +991,7 @@ function actionRow(
     copyBtn.classList?.add("glossa-copied");
     unschedule(inlineCopyTimer);
     inlineCopyTimer = schedule(() => {
-      if (!holder.isConnected) return;
+      if (!isActive()) return;
       copyBtn.innerHTML = COPY_SVG;
       copyBtn.title = getString("copy");
       copyBtn.classList?.remove("glossa-copied");
@@ -1006,7 +999,7 @@ function actionRow(
   });
 
   retryBtn.addEventListener("click", () => {
-    if (!holder.isConnected || inlineStreaming) return;
+    if (!isActive() || inlineStreaming) return;
     void runInlineTranslation(inlineSource, inlineScope);
   });
 

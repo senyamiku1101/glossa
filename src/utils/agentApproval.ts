@@ -43,6 +43,74 @@ export function isAgentDestructiveTool(name: string): boolean {
   return AGENT_DESTRUCTIVE_WRITE_TOOLS.has(name);
 }
 
+/**
+ * Determine whether a specific write-tool invocation performs a destructive
+ * removal or clearing action gated by `AgentWritePolicy.allowDestructive`.
+ */
+export function isAgentDestructiveCall(
+  name: string,
+  args?: Record<string, unknown>,
+): boolean {
+  if (AGENT_DESTRUCTIVE_WRITE_TOOLS.has(name)) return true;
+  const action = typeof args?.action === "string" ? args.action.trim() : "";
+  if (
+    name === "body_convert" &&
+    (action === "delete_body" || action === "delete")
+  ) {
+    return true;
+  }
+  if (name === "semantic_index" && action === "clear") return true;
+  if (name === "board_write" && action === "remove") return true;
+  return false;
+}
+
+const ACTION_DESTRUCTIVE_ENUMS: Record<string, ReadonlySet<string>> = {
+  body_convert: new Set(["delete_body", "delete"]),
+  semantic_index: new Set(["clear"]),
+  board_write: new Set(["remove"]),
+};
+
+/**
+ * Filter destructive `action` enum values out of multi-action tool schemas when
+ * `allowDestructive` is disabled so the model never advertises or attempts them.
+ */
+export function filterDestructiveActionsFromSchema(
+  toolName: string,
+  schema: Record<string, unknown>,
+  allowDestructive: boolean,
+): Record<string, unknown> {
+  if (allowDestructive) return schema;
+  const blocked = ACTION_DESTRUCTIVE_ENUMS[toolName];
+  if (!blocked) return schema;
+  const props = schema.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) {
+    return schema;
+  }
+  const propsRec = props as Record<string, unknown>;
+  const actionProp = propsRec.action;
+  if (
+    !actionProp ||
+    typeof actionProp !== "object" ||
+    Array.isArray(actionProp)
+  ) {
+    return schema;
+  }
+  const actionRec = actionProp as Record<string, unknown>;
+  if (!Array.isArray(actionRec.enum)) return schema;
+  return {
+    ...schema,
+    properties: {
+      ...propsRec,
+      action: {
+        ...actionRec,
+        enum: actionRec.enum.filter(
+          (val) => typeof val !== "string" || !blocked.has(val),
+        ),
+      },
+    },
+  };
+}
+
 export function isAgentWriteTool(name: string): boolean {
   return (
     AGENT_SAFE_WRITE_TOOLS.has(name) || AGENT_DESTRUCTIVE_WRITE_TOOLS.has(name)
@@ -484,11 +552,13 @@ export function buildWriteApprovalPreview(
       const ids = stringList(args.ids);
       return {
         actionKind: "board-remove",
-        risk,
+        risk: "destructive",
         summary: `${ids.length} card(s)`,
         details: [
           { label: "Card IDs", value: ids.join(", "), kind: "removed" },
         ],
+        warning:
+          "Removes the selected card(s) from Glossa's local sticky-note board.",
       };
     }
     const rawKey = typeof args.itemKey === "string" ? args.itemKey.trim() : "";
@@ -557,7 +627,7 @@ export function buildWriteApprovalPreview(
         summary,
         details,
         warning:
-          "Deletes Glossa Markdown body attachment(s); original PDFs remain intact.",
+          "Moves Glossa Markdown body attachment(s) to Zotero Trash; original PDFs remain intact.",
       };
     }
     return {

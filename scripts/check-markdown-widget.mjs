@@ -216,6 +216,98 @@ tbWidget.dispose();
 assert(tbWidget.root.removed);
 assert(tbPanel.removed);
 
+// Interactive edited-Markdown overwrite & batch-trash confirmation guards
+{
+  const enqueuedBatches = [];
+  const deletedPdfs = [];
+  const confirmCalls = [];
+  let confirmAnswer = false;
+  const pdfEdited = { key: "PDF_EDITED" };
+  const pdfClean = { key: "PDF_CLEAN" };
+  const uiMod = { exports: {} };
+  runInNewContext(outputText, {
+    module: uiMod,
+    exports: uiMod.exports,
+    require: (n) => {
+      if (n === "./markdownPrep/queue") {
+        return {
+          ...queue,
+          collectTargets: (items) => ({ pdfs: items }),
+          enqueueItems: async (items, opts) => {
+            enqueuedBatches.push({
+              keys: Array.from(items, (i) => i.key),
+              opts,
+            });
+          },
+          deleteBodyForPDF: async (pdf) => {
+            deletedPdfs.push(pdf.key);
+            return true;
+          },
+        };
+      }
+      if (n === "./markdownPrep/store") {
+        return {
+          findPreparedBody: async (pdf) => ({
+            origin: "hosted-md",
+            fresh: true,
+            userModified: pdf.key === "PDF_EDITED",
+            meta: {},
+            attachment: pdf,
+            info: { legacyAttachmentKey: pdf.key },
+          }),
+          findHostedAttachment: async () => undefined,
+        };
+      }
+      if (n === "../utils/locale") {
+        return {
+          getString: (k, o) => `${k}:${JSON.stringify(o?.args || {})}`,
+        };
+      }
+      if (n === "../../package.json") return { config: {} };
+      return {};
+    },
+    Services: {
+      prompt: {
+        confirm: (_w, _t, msg) => {
+          confirmCalls.push(msg);
+          return confirmAnswer;
+        },
+      },
+    },
+    Zotero: {
+      getMainWindow: () => ({}),
+      alert: () => {},
+    },
+    ztoolkit: { log: () => {} },
+    console,
+  });
+
+  // 1. Declining overwrite skips edited PDF while still converting unedited PDF in batch
+  confirmAnswer = false;
+  await uiMod.exports.convertItemsInteractive([pdfEdited, pdfClean]);
+  assert.equal(confirmCalls.length, 1);
+  assert.equal(enqueuedBatches.length, 1);
+  assert.deepEqual(enqueuedBatches[0].keys, ["PDF_CLEAN"]);
+
+  // 2. Confirming overwrite converts the full selection
+  confirmAnswer = true;
+  await uiMod.exports.convertItemsInteractive([pdfEdited, pdfClean]);
+  assert.equal(confirmCalls.length, 2);
+  assert.equal(enqueuedBatches.length, 2);
+  assert.deepEqual(enqueuedBatches[1].keys, ["PDF_EDITED", "PDF_CLEAN"]);
+
+  // 3. Declining trash confirmation on edited/batch selection deletes nothing
+  confirmAnswer = false;
+  await uiMod.exports.deleteSelectionInteractive([pdfEdited, pdfClean]);
+  assert.equal(confirmCalls.length, 3);
+  assert.equal(deletedPdfs.length, 0);
+
+  // 4. Confirming trash moves all selected bodies to Trash
+  confirmAnswer = true;
+  await uiMod.exports.deleteSelectionInteractive([pdfEdited, pdfClean]);
+  assert.deepEqual(deletedPdfs, ["PDF_EDITED", "PDF_CLEAN"]);
+}
+
 console.log(
   "Widget checks passed: empty, toggle, hover debounce, progress, cancel, retry, clear, status indicators, toolbar popover mode, idempotent disposal.",
 );

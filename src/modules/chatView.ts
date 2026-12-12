@@ -1390,7 +1390,23 @@ export class ChatView {
     const bucket = conversations.get(this.target.key);
     const convo = conversations.active(this.target.key);
     if (bucket.storageError) {
-      appendBubble(out, "error", getString("session-storage-error"));
+      const warning = appendBubble(
+        out,
+        "error",
+        getString("session-storage-error"),
+      );
+      const retry = this.win.document.createElementNS(
+        "http://www.w3.org/1999/xhtml",
+        "button",
+      ) as HTMLButtonElement;
+      retry.type = "button";
+      retry.textContent = getString("session-storage-retry");
+      retry.addEventListener("click", () => {
+        retry.disabled = true;
+        void conversations.retryStorage(bucket.key);
+      });
+      warning.append(" ", retry);
+      if (!bucket.loaded) return;
     }
     if (!bucket.loaded) {
       appendBubble(out, "hint", getString("loading"));

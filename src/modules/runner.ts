@@ -31,6 +31,7 @@ import {
   readActiveConfig,
   readAgentMaxSteps,
   resolveAgentConfig,
+  waitForConfigIdle,
 } from "./settings";
 import {
   reviewBlock,
@@ -93,12 +94,6 @@ class Runner {
     const { target, display } = request;
     const effectiveTarget = request.contextTarget ?? target;
     const key = target.key;
-    // One snapshot per question: switching profiles mid-stream changes
-    // nothing about this answer. Agent mode optionally uses its dedicated
-    // profile (`agent.profile`) when configured.
-    const config = request.agent
-      ? resolveAgentConfig().config
-      : readActiveConfig();
     const run: Run = {
       id: this.nextRunId++,
       key,
@@ -109,6 +104,14 @@ class Runner {
     conversations.setBusy(key);
 
     try {
+      if (typeof waitForConfigIdle === "function") {
+        await waitForConfigIdle();
+      }
+      // One snapshot per question, taken after any in-flight profile switch
+      // completes so URL and credentials never cross-wire.
+      const config = request.agent
+        ? resolveAgentConfig().config
+        : readActiveConfig();
       const convo = await conversations.ensureLoaded(key, target.label);
       if (convo.storageError)
         throw new Error(getString("session-storage-error"));
@@ -322,20 +325,18 @@ class Runner {
   }
 
   /** Approve the selected write tool call IDs for the paused Agent batch. */
-  submitApproval(approvedIds: string[], batchId?: string) {
+  submitApproval(approvedIds: string[], batchId: string) {
     const run = this.run;
     const resolve = run?.resolveApproval;
     if (!run || !resolve) return;
-    if (batchId && run.approvalBatchId && run.approvalBatchId !== batchId) {
-      return;
-    }
+    if (!batchId || run.approvalBatchId !== batchId) return;
     run.resolveApproval = undefined;
     run.approvalBatchId = undefined;
     resolve({ cancelled: false, approvedIds });
   }
 
   /** Reject all write tool calls in the paused Agent batch (the turn continues). */
-  rejectApproval(batchId?: string) {
+  rejectApproval(batchId: string) {
     this.submitApproval([], batchId);
   }
 

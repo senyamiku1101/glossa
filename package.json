@@ -1,7 +1,7 @@
 {
   "name": "glossa",
   "type": "module",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Fully open-source AI assistant for Zotero. No paid modules, no encrypted payloads.",
   "config": {
     "addonName": "Glossa",
@@ -35,7 +35,7 @@
   ],
   "scripts": {
     "start": "zotero-plugin serve",
-    "build": "tsc --noEmit && node scripts/pack-source.mjs && zotero-plugin build",
+    "build": "node scripts/pack-source.mjs && tsc --noEmit && zotero-plugin build",
     "lint:check": "prettier --check . && eslint .",
     "lint:fix": "prettier --write . && eslint . --fix",
     "release": "zotero-plugin release",

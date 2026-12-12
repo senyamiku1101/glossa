@@ -119,7 +119,10 @@ async function defaultDeleteCollection(col: Zotero.Collection): Promise<void> {
     await colsApi.trashTx([col.id]);
     return;
   }
-  await col.eraseTx();
+  // Zotero versions without a collection-level trash helper still support
+  // DataObject.deleted. eraseTx would permanently remove the collection.
+  col.deleted = true;
+  await col.saveTx();
 }
 
 async function defaultResolveIdentifier(
@@ -205,37 +208,89 @@ function normalizeIdentifierValue(value: string): string {
     .replace(/^https?:\/\/(dx\.)?doi\.org\//, "");
 }
 
-async function findExistingByIdentifierOrTitle(
-  libraryID: number,
-  candidate: { doi?: string; isbn?: string; title?: string; raw?: string },
-): Promise<Zotero.Item | undefined> {
-  const all = await Zotero.Items.getAll(libraryID, true, false);
-  const wantDoi = candidate.doi ? normalizeIdentifierValue(candidate.doi) : "";
-  const wantIsbn = candidate.isbn
-    ? candidate.isbn.replace(/[-\s]/g, "").toLowerCase()
-    : "";
-  const wantTitle = candidate.title ? candidate.title.trim().toLowerCase() : "";
-  const wantRawDoi =
-    candidate.raw && /10\.\d{4,9}\/\S+/i.test(candidate.raw)
-      ? normalizeIdentifierValue(candidate.raw)
-      : "";
+function extractArxivId(value: string): string {
+  const m =
+    /(?:arxiv(?:\.org\/(?:abs|pdf)\/|:)|10\.48550\/arxiv\.)(\d{4}\.\d{4,5}|[a-z-]+\/\d{7})(?:v\d+)?/i.exec(
+      value,
+    ) || /^(\d{4}\.\d{4,5})(?:v\d+)?$/i.exec(value.trim());
+  return m ? m[1].toLowerCase() : "";
+}
 
-  for (const item of all) {
-    if (!item || (item as any).deleted || !item.isRegularItem?.()) continue;
+type DuplicateLookupHit = { key: string; title: string };
+
+type LibraryDuplicateLookup = {
+  find(raw: string): DuplicateLookupHit | undefined;
+  registerRaw(raw: string, hit: DuplicateLookupHit): void;
+  registerItem(item: Zotero.Item): void;
+};
+
+async function buildLibraryDuplicateLookup(
+  libraryID: number,
+): Promise<LibraryDuplicateLookup> {
+  const byDoi = new Map<string, DuplicateLookupHit>();
+  const byArxiv = new Map<string, DuplicateLookupHit>();
+  const byIsbn = new Map<string, DuplicateLookupHit>();
+  const byTitle = new Map<string, DuplicateLookupHit>();
+  const byRaw = new Map<string, DuplicateLookupHit>();
+
+  const registerItem = (item: Zotero.Item) => {
+    if (!item || (item as any).deleted || !item.isRegularItem?.()) return;
+    const hit: DuplicateLookupHit = {
+      key: item.key,
+      title: safeField(item, "title"),
+    };
     const doi = normalizeIdentifierValue(safeField(item, "DOI"));
-    if ((wantDoi && doi === wantDoi) || (wantRawDoi && doi === wantRawDoi)) {
-      return item;
+    if (doi) {
+      byDoi.set(doi, hit);
+      const doiArxiv = extractArxivId(doi);
+      if (doiArxiv) byArxiv.set(doiArxiv, hit);
     }
-    if (wantIsbn) {
-      const isbn = safeField(item, "ISBN").replace(/[-\s]/g, "").toLowerCase();
-      if (isbn && isbn === wantIsbn) return item;
-    }
-    if (wantTitle) {
-      const title = safeField(item, "title").trim().toLowerCase();
-      if (title && title === wantTitle) return item;
-    }
-  }
-  return undefined;
+    const extraArxiv = extractArxivId(safeField(item, "extra"));
+    if (extraArxiv) byArxiv.set(extraArxiv, hit);
+    const urlArxiv = extractArxivId(safeField(item, "url"));
+    if (urlArxiv) byArxiv.set(urlArxiv, hit);
+    const isbn = safeField(item, "ISBN").replace(/[-\s]/g, "").toLowerCase();
+    if (isbn) byIsbn.set(isbn, hit);
+    const title = hit.title.trim().toLowerCase();
+    if (title) byTitle.set(title, hit);
+  };
+
+  const all = await Zotero.Items.getAll(libraryID, true, false);
+  for (const item of all) registerItem(item);
+
+  return {
+    find(raw: string): DuplicateLookupHit | undefined {
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      const directRaw = byRaw.get(trimmed.toLowerCase());
+      if (directRaw) return directRaw;
+      if (/10\.\d{4,9}\/\S+/i.test(trimmed)) {
+        const doiHit = byDoi.get(normalizeIdentifierValue(trimmed));
+        if (doiHit) return doiHit;
+      }
+      const arxiv = extractArxivId(trimmed);
+      if (arxiv) {
+        const arxivHit = byArxiv.get(arxiv);
+        if (arxivHit) return arxivHit;
+      }
+      const compactIsbn = trimmed.replace(/[-\s]/g, "").toLowerCase();
+      if (/^(?:97[89])?\d{9}[\dx]$/.test(compactIsbn)) {
+        const isbnHit = byIsbn.get(compactIsbn);
+        if (isbnHit) return isbnHit;
+      }
+      return byTitle.get(trimmed.toLowerCase());
+    },
+    registerRaw(raw: string, hit: DuplicateLookupHit) {
+      const norm = raw.trim().toLowerCase();
+      if (norm) byRaw.set(norm, hit);
+      if (/10\.\d{4,9}\/\S+/i.test(raw)) {
+        byDoi.set(normalizeIdentifierValue(raw), hit);
+      }
+      const arxiv = extractArxivId(raw);
+      if (arxiv) byArxiv.set(arxiv, hit);
+    },
+    registerItem,
+  };
 }
 
 function assertNoCircularParent(
@@ -764,10 +819,8 @@ export function createWriteTools(
         parentKey: resolveCollectionParentKey(col),
       };
 
-      if (hasName) {
-        col.name = reqString(args, "name");
-      }
-
+      // Validate both requested fields before changing Zotero's cached object.
+      const nextName = hasName ? reqString(args, "name") : undefined;
       if (hasParent) {
         const rawParent = args["parentKey"];
         if (rawParent === null || rawParent === "") {
@@ -798,6 +851,7 @@ export function createWriteTools(
         }
       }
 
+      if (nextName !== undefined) col.name = nextName;
       await col.saveTx();
       return jsonToolResult({
         key: col.key,
@@ -836,7 +890,7 @@ export function createWriteTools(
       required: ["collectionKey"],
       additionalProperties: false,
     },
-    async handler(args) {
+    async handler(args, ctx) {
       if (args["permanent"] === true) {
         throw new McpToolError(
           "PERMISSION_DENIED",
@@ -847,6 +901,12 @@ export function createWriteTools(
       assertLibraryWritable(libraryID);
       const collectionKey = reqString(args, "collectionKey");
       const trashItemsFlag = optBool(args, "trashItems", false);
+      if (trashItemsFlag && !ctx.permissions.itemsAndTrash) {
+        throw new McpToolError(
+          "PERMISSION_DENIED",
+          "Trashing collection items also requires the itemsAndTrash permission.",
+        );
+      }
 
       const col = Zotero.Collections.getByLibraryAndKey(
         libraryID,
@@ -1372,19 +1432,22 @@ export function createWriteTools(
         targetCol = found;
       }
 
+      const duplicateLookup =
+        duplicates === "skip"
+          ? await buildLibraryDuplicateLookup(libraryID)
+          : undefined;
+
       const results: Array<Record<string, unknown>> = [];
       for (const rawId of identifiers) {
         try {
-          if (duplicates === "skip") {
-            const existing = await findExistingByIdentifierOrTitle(libraryID, {
-              raw: rawId,
-            });
+          if (duplicateLookup) {
+            const existing = duplicateLookup.find(rawId);
             if (existing) {
               results.push({
                 identifier: rawId,
                 status: "duplicate",
                 existingItemKey: existing.key,
-                existingTitle: safeField(existing, "title"),
+                existingTitle: existing.title,
               });
               continue;
             }
@@ -1409,6 +1472,15 @@ export function createWriteTools(
             saveAttachments,
             save: true,
           });
+          if (duplicateLookup && resolved.items.length > 0) {
+            for (const it of resolved.items) {
+              duplicateLookup.registerItem(it);
+            }
+            duplicateLookup.registerRaw(rawId, {
+              key: resolved.items[0].key,
+              title: safeField(resolved.items[0], "title"),
+            });
+          }
           if (targetCol && resolved.items.length > 0) {
             const ids = resolved.items.map((it) => it.id);
             await runInTransaction(async () => {

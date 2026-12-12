@@ -262,7 +262,7 @@ const buckets = new Map();
 let activeModel = "text-embedding-3-small";
 let embedCalls = 0;
 
-const store = new semanticStoreMod.SemanticStore({
+const storeDeps = {
   readConfig: () => ({
     protocol: "openai-chat",
     url: "https://api.openai.com",
@@ -282,7 +282,7 @@ const store = new semanticStoreMod.SemanticStore({
           meta: { bodySha1: "sha-pdf1" },
         }
       : undefined,
-  getBodyCacheTag: async (pdf) => (pdf.key === "PDF1" ? "tag-pdf1" : ""),
+  getBodyCacheTag: async (body) => body.meta.bodySha1,
   readZoteroFulltextCache: async (pdf) =>
     pdf.key === "PDF2"
       ? "Cached fulltext about aeroacoustic duct mode attenuation and fan noise."
@@ -294,7 +294,39 @@ const store = new semanticStoreMod.SemanticStore({
   removeBucketFiles: async (hash) => {
     buckets.delete(hash);
   },
-});
+};
+const store = new semanticStoreMod.SemanticStore(storeDeps);
+
+// Never publish a failed snapshot, including at a full batch boundary.
+for (const size of [1, 5]) {
+  let fail = true;
+  const isolated = new semanticStoreMod.SemanticStore({
+    ...storeDeps,
+    writeBucketFiles: async () => {
+      if (fail) throw new Error("disk full");
+    },
+  });
+  const batch = Array.from({ length: size }, (_, i) => ({
+    ...byId.get(3),
+    key: `B${i}`,
+  }));
+  await assert.rejects(isolated.indexItems({ items: batch }), /disk full/);
+  const failed = await isolated.getStatus();
+  assert.equal(failed.indexedItems, 0);
+  assert.equal(failed.progress.indexed, 0);
+  fail = false;
+  assert.equal((await isolated.indexItems({ items: batch })).indexed, size);
+  fail = true;
+  await assert.rejects(
+    isolated.indexItems({ items: [{ ...batch[0], dateModified: "changed" }] }),
+    /disk full/,
+  );
+  assert.equal(
+    (await isolated.indexItems({ items: batch })).skipped,
+    size,
+    "failed replacements keep the old fingerprint",
+  );
+}
 
 let perms = { ...mcpProtocol.DEFAULT_MCP_PERMISSIONS };
 const router = mcpProtocol.createMcpRouter({
@@ -324,6 +356,21 @@ async function callTool(name, args = {}) {
     isError: Boolean(body.result.isError),
     payload: JSON.parse(body.result.content[0].text),
   };
+}
+
+// Duplicates in the same request must not incur repeated embedding calls.
+{
+  const isolated = new semanticStoreMod.SemanticStore({
+    ...storeDeps,
+    writeBucketFiles: async () => {},
+  });
+  const before = embedCalls;
+  const res = await isolated.indexItems({
+    items: [byId.get(3), byId.get(3)],
+    force: true,
+  });
+  assert.equal(res.indexed, 1);
+  assert.equal(embedCalls - before, 1);
 }
 
 // 3. Double permission gate (mcp.semantic.enabled + mcp.write.glossa)
@@ -372,6 +419,28 @@ assert.equal((await listTools()).length, 4);
   assert.equal(status.payload.data.sourceBreakdown["glossa-markdown"], 1);
   assert.equal(status.payload.data.sourceBreakdown["zotero-fulltext"], 1);
   assert.equal(status.payload.data.sourceBreakdown["abstract-only"], 1);
+}
+
+// A cold read started before clear must not republish the removed snapshot.
+{
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const cold = new semanticStoreMod.SemanticStore({
+    ...storeDeps,
+    readBucketFiles: async (hash) => {
+      const snapshot = buckets.get(hash);
+      await gate;
+      return snapshot;
+    },
+    removeBucketFiles: async () => {},
+  });
+  const stale = cold.getStatus();
+  await cold.clear();
+  release();
+  await stale;
+  assert.equal((await cold.getStatus()).indexedItems, 0);
 }
 
 // 5. semantic_search & semantic_similar
@@ -520,6 +589,20 @@ assert.equal((await listTools()).length, 4);
   const b2 = await bCall({ action: "index", maxItems: 1 });
   assert.equal(b2.data.indexed, 1);
   assert.equal(b2.data.totalIndexedItems, 3);
+
+  // When all 3 items are indexed and the tail item (`P_SOLAR`) changes later,
+  // `maxItems: 1` must prioritize the stale tail item instead of skipping head items!
+  const solarItem = byKey.get("1/P_SOLAR");
+  const prevMod = solarItem.dateModified;
+  solarItem.dateModified = "2026-12-12T16:00:00Z";
+  const bStale = await bCall({ action: "index", maxItems: 1 });
+  solarItem.dateModified = prevMod;
+  assert.equal(bStale.data.staleCandidates, 1);
+  assert.equal(
+    bStale.data.indexed,
+    1,
+    "Changed tail item must be scheduled ahead of up-to-date head items",
+  );
 }
 
 console.log(

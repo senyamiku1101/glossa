@@ -429,6 +429,7 @@ export async function writeCacheEntry(
 
 export async function loadCacheEntry(
   dirName: string,
+  mode: "body" | "layout" | "full" = "full",
 ): Promise<CacheEntryData | undefined> {
   const dir = cacheEntryPath(dirName);
   const meta = await readJson<HostedBodyMeta>(paths().join(dir, "meta.json"));
@@ -440,8 +441,10 @@ export async function loadCacheEntry(
     return undefined;
   const markdown = await readText(paths().join(dir, "body.md"));
   if (markdown === undefined) return undefined;
+  if (mode === "body") return { meta, markdown, blocks: [], resources: [] };
   const blocks =
     (await readJson<BlockLoc[]>(paths().join(dir, "blocks.json"))) ?? [];
+  if (mode === "layout") return { meta, markdown, blocks, resources: [] };
   const manifest =
     (await readJson<{ relativePath: string; mime: string }[]>(
       paths().join(dir, "resources.json"),

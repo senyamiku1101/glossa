@@ -469,9 +469,15 @@ async function getDocIndex(target: Target): Promise<DocIndex | undefined> {
     // The generated body changes independently of the PDF file, and toggling
     // `readContext` switches between Markdown and raw PDF extraction; both
     // must participate in the cache key.
-    const hostedTag = settings.readContext
-      ? await getBodyCacheTag(attachment, state)
-      : "";
+    const hosted = settings.readContext
+      ? await readBodyForContext(attachment, {
+          legacyAttachmentKey: state?.hostedAttachmentKey,
+          fingerprint: state?.source,
+          // Only read-only libraries may use the working cache as a fallback.
+          allowCache: state?.status === "read-only",
+        })
+      : undefined;
+    const hostedTag = hosted?.fresh ? await getBodyCacheTag(hosted, state) : "";
     const cacheKey = `${attachment.libraryID}/${attachment.key}@${mtime ?? 0}:${settings.readContext ? "md" : "pdf"}|${hostedTag}`;
     const hit = indexCache.get(cacheKey);
     if (hit) {
@@ -484,25 +490,15 @@ async function getDocIndex(target: Target): Promise<DocIndex | undefined> {
     // matches the current source file. A stale/missing/invalid bundle falls back
     // to a legacy body, then to the existing extractor below; this read path
     // never uploads anything and never writes.
-    if (settings.readContext) {
-      const hosted = await readBodyForContext(attachment, {
-        legacyAttachmentKey: state?.hostedAttachmentKey,
-        fingerprint: state?.source,
-        // The working cache is a fallback only for a read-only library, where a
-        // bundle cannot be written. A missing product in a writable library
-        // falls back to the normal PDF text path instead.
-        allowCache: state?.status === "read-only",
-      });
-      if (hosted?.fresh) {
+    if (hosted) {
+      if (hosted.fresh) {
         const index = hostedDocIndex(hosted);
         rememberIndex(cacheKey, index);
         return index;
       }
-      if (hosted && !hosted.fresh) {
-        ztoolkit.log(
-          "[Glossa] prepared Markdown is stale; falling back to PDF text",
-        );
-      }
+      ztoolkit.log(
+        "[Glossa] prepared Markdown is stale; falling back to PDF text",
+      );
     }
     const text = await getPDFPlainText(attachment);
     if (text.trim()) {
@@ -615,7 +611,8 @@ export function splitPreparedMarkdown(markdown: string): {
     const cleaned = rawLine.replace(/<!--[\s\S]*?-->/g, "");
     if (!cleaned.trim()) continue;
     bodyLines.push(cleaned);
-    if (current) current.lines.push(cleaned);
+    current ??= { label: "", lines: [] };
+    current.lines.push(cleaned);
   }
   if (current) {
     sections.push({

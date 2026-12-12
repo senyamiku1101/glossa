@@ -554,6 +554,18 @@ export async function runAgentTurn(
       break;
     }
 
+    // Approval checkboxes and tool results are keyed by call ID. Ambiguous
+    // IDs could turn approval of one write into approval of another.
+    const ids = new Set(toolCalls.map((call) => call.callId));
+    if (
+      ids.size !== toolCalls.length ||
+      toolCalls.some((call) => !call.callId?.trim())
+    ) {
+      const message = getString("agent-invalid-tool-ids");
+      if (!hasExecutedWrite()) throw new Error(message);
+      return buildOutcome(`⚠️ ${message}`, false);
+    }
+
     // Record assistant's tool-call turn before executing tools.
     loopMessages.push({
       role: "assistant",

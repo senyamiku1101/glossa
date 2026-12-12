@@ -1,9 +1,10 @@
 /**
- * Phase 3 Glossa-exclusive MCP tools (9 tools: 6 read-only + 3 gated under
+ * Phase 3 Glossa-exclusive MCP tools (10 tools: 7 read-only + 3 gated under
  * `mcp.write.glossa`):
  *
  * Read-only:
  * - body_get: Paginated clean Glossa Markdown body, quality metadata & outline
+ * - body_search: Search within a paper with page and heading anchors
  * - body_blocks: Structured blocks (figure/table/equation/heading) + native MCP
  *                multimodal `image` content blocks from `blocks.json`
  * - body_tasks: PaddleOCR / MinerU background conversion queue state
@@ -17,7 +18,11 @@
  * - board_write: Pin new cards to or remove cards from the sticky-note board
  */
 import type { BoardEntry, BoardMode, BoardStatus } from "../../utils/board";
-import type { GlossaryTerm } from "../../utils/glossary";
+import {
+  glossaryKey,
+  prepareTerm,
+  type GlossaryTerm,
+} from "../../utils/glossary";
 import {
   parseSessionFile,
   sessionTitle,
@@ -46,7 +51,6 @@ import {
 } from "../markdownPrep/queue";
 import { readSettings as readMarkdownSettings } from "../markdownPrep/settings";
 import {
-  findPreparedBody,
   readBodyForContext,
   readPreparedAsset,
   readPreparedLayout,
@@ -70,7 +74,6 @@ import {
 } from "./helpers";
 
 export type GlossaToolDeps = {
-  findPreparedBody: typeof findPreparedBody;
   readBodyForContext: typeof readBodyForContext;
   readPreparedLayout: typeof readPreparedLayout;
   readPreparedAsset: typeof readPreparedAsset;
@@ -100,6 +103,9 @@ export type GlossaToolDeps = {
   glossaryList: (query?: string) => GlossaryTerm[];
   glossaryMatch: (text: string) => Promise<GlossaryTerm[]>;
   glossarySave: (term: GlossaryTerm, previousSource?: string) => Promise<void>;
+  glossarySaveBatch?: (
+    entries: ReadonlyArray<{ term: GlossaryTerm; previousSource?: string }>,
+  ) => Promise<GlossaryTerm[]>;
   glossaryRemove: (source: string) => Promise<void>;
   boardEnsureLoaded: () => Promise<void>;
   boardList: () => BoardEntry[];
@@ -299,7 +305,6 @@ async function defaultReadZoteroFulltextCache(
 
 function defaultDeps(): GlossaToolDeps {
   return {
-    findPreparedBody,
     readBodyForContext,
     readPreparedLayout,
     readPreparedAsset,
@@ -319,6 +324,7 @@ function defaultDeps(): GlossaToolDeps {
     glossaryList: (q) => glossary.list(q),
     glossaryMatch: async (text) => (await glossary.snapshot()).match(text),
     glossarySave: (term, prev) => glossary.save(term, prev),
+    glossarySaveBatch: (entries) => glossary.saveBatch(entries),
     glossaryRemove: (source) => glossary.remove(source),
     boardEnsureLoaded: () => board.ensureLoaded(),
     boardList: () => board.list(),
@@ -441,7 +447,13 @@ function serializePrepState(row: PrepState): Record<string, unknown> {
 export function createGlossaTools(
   overrides: Partial<GlossaToolDeps> = {},
 ): McpToolDef[] {
-  const deps: GlossaToolDeps = { ...defaultDeps(), ...overrides };
+  const deps: GlossaToolDeps = {
+    ...defaultDeps(),
+    ...(overrides.glossarySave && !overrides.glossarySaveBatch
+      ? { glossarySaveBatch: undefined }
+      : {}),
+    ...overrides,
+  };
 
   // =========================================================================
   // 1. body_get (read-only)
@@ -515,7 +527,7 @@ export function createGlossaTools(
       const maxChars = optInt(args, "maxChars", 60_000, 200, 300_000);
 
       const body = await deps.readBodyForContext(pdf);
-      if (!body || !body.markdown.trim()) {
+      if (!body || body.fresh === false || !body.markdown.trim()) {
         let rawText: string;
         try {
           rawText = (await deps.readZoteroFulltextCache(pdf)).trim();
@@ -549,7 +561,7 @@ export function createGlossaTools(
           source: "zotero-pdf",
           meta: {
             parser: "zotero-pdf-fallback",
-            status: "not-converted",
+            status: body?.fresh === false ? "stale" : "not-converted",
             pageCount: rawSliced.pageCount,
           },
           ...(rawSliced.returnedPages
@@ -565,7 +577,6 @@ export function createGlossaTools(
             : {}),
         });
       }
-      const ref = await deps.findPreparedBody(pdf).catch(() => undefined);
       const outline = includeOutline
         ? extractMarkdownOutline(body.markdown)
         : undefined;
@@ -593,8 +604,8 @@ export function createGlossaTools(
       return jsonToolResult({
         itemKey: item.key,
         pdfKey: pdf.key,
-        ...(ref?.attachment?.key
-          ? { hostedAttachmentKey: ref.attachment.key }
+        ...(body.attachment?.key
+          ? { hostedAttachmentKey: body.attachment.key }
           : {}),
         title: safeField(item, "title"),
         filename: (pdf as any).attachmentFilename || safeField(pdf, "title"),
@@ -1130,7 +1141,7 @@ export function createGlossaTools(
   const bodyConvert: McpToolDef = {
     name: "body_convert",
     description:
-      'Control Glossa\'s PaddleOCR / MinerU conversion queue: "enqueue" items or a collection (capped at 20 PDFs per call to protect cloud quota), "cancel" queued/running tasks, "retry" failed PDFs, or "delete_body" to remove generated Markdown attachments.',
+      'Control Glossa\'s PaddleOCR / MinerU conversion queue: "enqueue" items or a collection (capped at 20 PDFs per call to protect cloud quota), "cancel" queued/running tasks, "retry" failed PDFs, or "delete_body" to move generated Markdown attachments to Zotero Trash.',
     writeGroup: "glossa",
     annotations: {
       readOnlyHint: false,
@@ -1289,8 +1300,8 @@ export function createGlossaTools(
         for (const key of itemKeys) {
           try {
             const { pdf } = await resolveTargetPdf(libraryID, key);
-            await deps.retryItem(pdf);
-            retried.push(pdf.key);
+            if (await deps.retryItem(pdf)) retried.push(pdf.key);
+            else failed.push({ key, error: "No task was queued for retry." });
           } catch (error) {
             failed.push({
               key,
@@ -1338,7 +1349,7 @@ export function createGlossaTools(
   const sessionsQuery: McpToolDef = {
     name: "sessions_query",
     description:
-      "List, read, or search Glossa's local per-paper AI conversation sessions. Provide itemKey to list a paper's sessions, add sessionId to read full Q&A turns, or omit itemKey to search across all saved conversations.",
+      "List, read, or search Glossa's local per-paper AI conversation sessions. Provide itemKey to list a paper's sessions, add sessionId to read full Q&A turns, or omit itemKey to search across saved per-paper files (not global dock history).",
     annotations: READ_ONLY,
     inputSchema: {
       type: "object",
@@ -1637,10 +1648,10 @@ export function createGlossaTools(
             properties: {
               source: { type: "string" },
               target: { type: "string" },
-              note: { type: "string" },
               previousSource: { type: "string" },
             },
             required: ["source", "target"],
+            additionalProperties: false,
           },
           description: 'Terms to save when action is "upsert".',
         },
@@ -1669,8 +1680,9 @@ export function createGlossaTools(
             "At most 100 glossary terms may be upserted per call.",
           );
         }
-        const saved: GlossaryTerm[] = [];
-        for (const entry of raw) {
+        // Reject malformed batches (including unsupported fields or length/key
+        // violations) before persisting any earlier entries.
+        const entries = raw.map((entry) => {
           if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
             throw new McpToolError(
               "INVALID_PARAMS",
@@ -1678,22 +1690,51 @@ export function createGlossaTools(
             );
           }
           const rec = entry as Record<string, unknown>;
+          for (const key of Object.keys(rec)) {
+            if (
+              key !== "source" &&
+              key !== "target" &&
+              key !== "previousSource"
+            ) {
+              throw new McpToolError(
+                "INVALID_PARAMS",
+                `Unsupported glossary term field "${key}". Only "source", "target", and optional "previousSource" are persisted.`,
+              );
+            }
+          }
           const source = reqString(rec, "source");
           const target = reqString(rec, "target");
-          const note = optString(rec, "note");
           const previousSource = optString(rec, "previousSource");
-          const term: GlossaryTerm = {
-            source,
-            target,
-            ...(note ? { note } : {}),
-          };
+          const prepared = prepareTerm({ source, target });
+          if (!prepared.ok) {
+            throw new McpToolError(
+              "INVALID_PARAMS",
+              `Invalid glossary term "${source.slice(0, 40)}": source (max 200 chars) and target (max 500 chars) must be non-empty.`,
+            );
+          }
+          if (previousSource !== undefined && !glossaryKey(previousSource)) {
+            throw new McpToolError(
+              "INVALID_PARAMS",
+              `Invalid previousSource "${previousSource.slice(0, 40)}".`,
+            );
+          }
+          return { term: prepared.term, previousSource };
+        });
+        if (deps.glossarySaveBatch) {
+          const saved = await deps.glossarySaveBatch(entries);
+          return jsonToolResult({
+            action: "upsert",
+            savedCount: saved.length,
+            saved,
+          });
+        }
+        for (const { term, previousSource } of entries) {
           await deps.glossarySave(term, previousSource);
-          saved.push(term);
         }
         return jsonToolResult({
           action: "upsert",
-          savedCount: saved.length,
-          saved,
+          savedCount: entries.length,
+          saved: entries.map(({ term }) => term),
         });
       }
 

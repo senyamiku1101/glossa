@@ -50,19 +50,16 @@ export type EnqueueOptions = {
 
 type JobOptions = {
   automatic: boolean;
-
   force: boolean;
   /** Status of an existing usable body before this attempt (failure keeps it). */
   previousStatus?: PrepStatus;
-  /** Existing cloud job id: poll it instead of uploading the PDF again. */
-  resumeJobId?: string;
 };
 
 export function resumeJobFor(
   row: Pick<PrepState, "remote" | "detail" | "status">,
   settings: MarkdownSettings,
 ): string | undefined {
-  const jobId = row.remote?.jobId;
+  const jobId = row.remote?.jobId?.trim();
   if (!jobId) return undefined;
   if (
     row.status === "done" ||
@@ -130,7 +127,7 @@ const waitingTimers = new Map<string, number>();
 const waitingAttempts = new Map<string, number>();
 /** itemID -> state key for live source PDFs, for delete notifications. */
 const itemIDToStateKey = new Map<number, string>();
-/** hosted attachment itemID -> source PDF key. */
+/** Hosted attachment itemID -> library-qualified queue key of the source PDF. */
 const hostedItemIDToSource = new Map<number, string>();
 
 type Timer = (handler: () => void, timeout?: number) => number;
@@ -242,12 +239,16 @@ function scheduleSave() {
   saveTimer = timer(fire, 400);
 }
 
-async function flushJournal() {
-  try {
-    await saveJournal(snapshot());
-  } catch (error) {
-    log("queue journal write failed", error);
-  }
+// Timer, submission and shutdown flushes share one atomic replacement path.
+let journalWrite = Promise.resolve();
+function flushJournal() {
+  const rows = snapshot();
+  journalWrite = journalWrite
+    .then(() => saveJournal(rows))
+    .catch((error) => {
+      log("queue journal write failed", error);
+    });
+  return journalWrite;
 }
 
 function patchState(
@@ -304,7 +305,11 @@ function rememberHosted(
   attachment: Zotero.Item | undefined,
   sourceKey: string,
 ) {
-  if (attachment?.id) hostedItemIDToSource.set(attachment.id, sourceKey);
+  if (attachment?.id)
+    hostedItemIDToSource.set(
+      attachment.id,
+      stateKey(attachment.libraryID, sourceKey),
+    );
 }
 
 function displayTitle(item: Zotero.Item): string {
@@ -387,12 +392,7 @@ export async function initMarkdownQueue(): Promise<void> {
     }
     for (const row of recovered.resume) {
       if (!states.has(row.key)) continue;
-      const resumeJobId = resumeJobFor(row, readSettings());
-      jobOptions.set(row.key, {
-        automatic: true,
-        force: false,
-        resumeJobId,
-      });
+      jobOptions.set(row.key, { automatic: true, force: false });
       pushJob(row.key);
     }
     registerNotifier();
@@ -511,7 +511,6 @@ export async function enqueueItems(
   options: EnqueueOptions = {},
 ): Promise<BatchSummary> {
   if (!initialized) await initMarkdownQueue();
-  const settings = readSettings();
   const { pdfs, noPdf } = collectPDFs([...(items || [])]);
   const summary: BatchSummary = {
     total: pdfs.length + noPdf.length,
@@ -567,7 +566,7 @@ export async function enqueueItems(
         pdf,
         existing.hostedAttachmentKey,
       );
-      if (prepared) {
+      if (prepared && (prepared.fresh !== false || prepared.userModified)) {
         await restoreRowFromPrepared(pdf, prepared, existing);
         summary.skipped += 1;
         continue;
@@ -583,7 +582,7 @@ export async function enqueueItems(
     }
     if (!existing && !options.force) {
       const prepared = await findPreparedBody(pdf);
-      if (prepared) {
+      if (prepared && (prepared.fresh !== false || prepared.userModified)) {
         await restoreRowFromPrepared(pdf, prepared);
         summary.skipped += 1;
         continue;
@@ -598,18 +597,18 @@ export async function enqueueItems(
     ensureRow(pdf, {
       status: "queued",
       reason: undefined,
-      detail: undefined,
+      detail: existing?.detail?.startsWith("resume-")
+        ? existing.detail
+        : undefined,
       lastAttemptError: undefined,
       progress: undefined,
       title: displayTitle(pdf),
     });
     jobOptions.set(key, {
       automatic: false,
-
       force: options.force === true,
       previousStatus:
         existing && hasBody(existing.status) ? existing.status : undefined,
-      resumeJobId: existing ? resumeJobFor(existing, settings) : undefined,
     });
     pushJob(key);
     summary.queued += 1;
@@ -741,7 +740,7 @@ export async function retryItem(
 
 export function cancel(key: string): boolean {
   const row = states.get(key);
-  if (!row) return false;
+  if (!row || !isRowActive(row.status)) return false;
   if (running?.key === key) {
     running.cancelled = true;
     try {
@@ -772,24 +771,18 @@ function removeFromJobs(key: string) {
 
 export function resumePending(): void {
   if (!initialized) return;
-  const settings = readSettings();
   for (const row of [...states.values()]) {
     if (
       row.status === "waiting-config" ||
       row.status === "queued" ||
       row.status === "waiting-file"
     ) {
-      const resumeJobId = resumeJobFor(row, settings);
-      jobOptions.set(row.key, {
-        automatic: true,
-        force: false,
-        resumeJobId,
-      });
-      if (row.status !== "queued" || resumeJobId) {
+      jobOptions.set(row.key, { automatic: true, force: false });
+      if (row.status !== "queued") {
         patchState(row.key, {
           status: "queued",
           reason: undefined,
-          detail: resumeJobId ? "resume-restart" : undefined,
+          detail: row.detail?.startsWith("resume-") ? row.detail : undefined,
           progress: undefined,
         });
       }
@@ -822,12 +815,7 @@ async function recoverQueuedRows(): Promise<void> {
       continue;
     }
     if (!jobOptions.has(row.key)) {
-      const settings = readSettings();
-      jobOptions.set(row.key, {
-        automatic: true,
-        force: false,
-        resumeJobId: resumeJobFor(row, settings),
-      });
+      jobOptions.set(row.key, { automatic: true, force: false });
     }
     pushJob(row.key);
     recovered += 1;
@@ -836,7 +824,8 @@ async function recoverQueuedRows(): Promise<void> {
     log(`queue recovered ${recovered} stranded queued row(s)`);
     scheduleSave();
   }
-  void pump();
+  // An empty pump schedules another kick on exit. Stop polling when idle.
+  if (jobs.length) void pump();
 }
 
 function scheduleKick(delay = 600): void {
@@ -904,6 +893,8 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
   if (!isRowActive(row.status)) return;
   const previousStatus = row.status;
   const pdf = await resolvePDFAsync(row.libraryID, row.attachmentKey);
+  // Cancel or removal can occur before a running controller exists.
+  if (disposed || states.get(key) !== row) return;
   if (!pdf) {
     patchState(key, {
       status: "failed",
@@ -917,9 +908,35 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
   const settings = readSettings();
   const previousRemote = row.remote;
   const previousHostedKey = row.hostedAttachmentKey;
+  // Never silently turn recovery of a paid job into a fresh upload. A queued
+  // job can outlive both its provider settings and the original source PDF.
+  const recovering = row.detail?.startsWith("resume-");
+  const resumeJobId = recovering ? resumeJobFor(row, settings) : undefined;
+  const rejectRecovery = (detail: string) =>
+    patchState(key, {
+      status: "cancelled",
+      reason: "cancelled",
+      progress: undefined,
+      detail,
+      lastAttemptError: `${detail}; retry manually`,
+      remote: undefined,
+    });
+  const configVersion = readParserConfigVersion(settings);
+  if (recovering && (!resumeJobId || row.submittedConfig !== configVersion)) {
+    rejectRecovery("job-config-changed-or-unknown");
+    return;
+  }
   running = { key, controller: undefined, cancelled: false };
+  const isCancelledNow = () =>
+    disposed ||
+    !states.has(key) ||
+    Boolean(running?.cancelled) ||
+    states.get(key)?.status === "cancelled";
   patchState(key, {
     status: "running",
+    remote: resumeJobId ? previousRemote : undefined,
+    submittedConfig: resumeJobId ? row.submittedConfig : undefined,
+    submittedSource: resumeJobId ? row.submittedSource : undefined,
     attempts: (row.attempts ?? 0) + 1,
     progress: { stage: "converting" },
     reason: undefined,
@@ -929,7 +946,9 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
     patchState(key, {
       status: "waiting-config",
       reason: "paddle-not-configured",
-      detail: "markdown-disabled",
+      detail: resumeJobId
+        ? "resume-blocked:markdown-disabled"
+        : "markdown-disabled",
       progress: undefined,
     });
     return;
@@ -950,6 +969,7 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
   } catch {
     /* Ignore an unavailable optional host API. */
   }
+  if (isCancelledNow()) return;
   if (!pdfPath) {
     await markWaitingFile(key, options);
     return;
@@ -958,6 +978,7 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
   try {
     fingerprint = await sourceFingerprintFromItem(pdf);
   } catch (error) {
+    if (isCancelledNow()) return;
     patchState(key, {
       status: "failed",
       reason: "paddle-invalid-output",
@@ -966,12 +987,20 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
     });
     return;
   }
+  if (isCancelledNow()) return;
   if (!fingerprint) {
     await markWaitingFile(key, options);
     return;
   }
 
-  const configVersion = readParserConfigVersion(settings);
+  if (
+    resumeJobId &&
+    (row.submittedSource?.md5 !== fingerprint.md5 ||
+      row.submittedSource.size !== fingerprint.size)
+  ) {
+    rejectRecovery("job-source-changed-or-unknown");
+    return;
+  }
   const cacheInput = {
     md5: fingerprint.md5,
     size: fingerprint.size,
@@ -980,10 +1009,12 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
     converterVersion: CONVERTER_VERSION,
     configVersion,
   };
-  if (!options.force) {
-    const cached = await findCacheEntry(await loadCacheIndex(), cacheInput);
+  if (!options.force && !resumeJobId) {
+    const cached = findCacheEntry(await loadCacheIndex(), cacheInput);
+    if (isCancelledNow()) return;
     if (cached) {
       const entry = await loadCacheEntry(cached.dir);
+      if (isCancelledNow()) return;
       if (
         entry &&
         entry.meta.sourceKey === pdf.key &&
@@ -999,20 +1030,29 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
         );
         return;
       }
-      await dropCacheEntry(cached.dir);
+      if (!entry || entry.meta.sourceKey === pdf.key)
+        await dropCacheEntry(cached.dir);
     }
   }
 
   const gate = await resolveCloudGate({
     settings,
-
     automatic: options.automatic,
   });
+  if (isCancelledNow()) return;
+  const currentSettings = readSettings();
+  if (
+    !currentSettings.enabled ||
+    readParserConfigVersion(currentSettings) !== configVersion
+  ) {
+    rejectRecovery("job-config-changed-during-preparation");
+    return;
+  }
   if (!gate.ok) {
     patchState(key, {
       status: gate.status as PrepStatus,
       reason: gate.reason,
-      detail: options.resumeJobId
+      detail: resumeJobId
         ? `resume-blocked:${gate.detail ?? "waiting"}`
         : gate.detail,
       progress: undefined,
@@ -1022,14 +1062,16 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
 
   const controller = createAbortController();
   if (running?.key === key) running.controller = controller;
-  patchState(key, { progress: { stage: "uploading" } });
+  patchState(key, {
+    progress: { stage: resumeJobId ? "polling" : "uploading" },
+  });
 
   let outcome: ParseOutcome;
   try {
     const parseOptions: ParseOptions = {
       apiKey: gate.apiKey,
 
-      isCancelled: () => Boolean(running?.cancelled),
+      isCancelled: isCancelledNow,
       ...(controller ? { cancelSignal: controller.signal } : {}),
       onProgress: (event: ProgressEvent) => {
         if (states.get(key)?.status === "running") {
@@ -1037,14 +1079,16 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
         }
       },
       onSubmitted: (remote: RemoteInfo) => {
-        const prior = states.get(key)?.remote ?? previousRemote;
+        if (isCancelledNow()) return;
         patchState(key, {
-          remote: mergeRemote(prior, remote),
+          remote,
+          submittedSource: { md5: cacheInput.md5, size: cacheInput.size },
+          submittedConfig: configVersion,
           detail: "resume-polling",
         });
         void flushJournal();
       },
-      ...(options.resumeJobId ? { resumeJobId: options.resumeJobId } : {}),
+      ...(resumeJobId ? { resumeJobId } : {}),
     };
     outcome = await gate.source.parse(
       { attachment: pdf, pdfPath, fingerprint },
@@ -1058,9 +1102,6 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
       detail: String(error),
     };
   }
-  const isCancelledNow = () =>
-    Boolean(running?.key === key && running.cancelled) ||
-    states.get(key)?.status === "cancelled";
 
   if (isCancelledNow()) {
     patchState(key, {
@@ -1119,7 +1160,7 @@ async function runJobAttempt(key: string, options: JobOptions): Promise<void> {
   if (!result.ok) {
     if (result.reason === "user-modified-body") {
       patchState(key, {
-        status: previousStatus,
+        status: options.previousStatus ?? "stale",
         progress: undefined,
         lastAttemptError: "user-modified-body",
         remote: previousRemote,
@@ -1275,7 +1316,9 @@ async function markWaitingFile(key: string, options: JobOptions) {
   patchState(key, {
     status: "waiting-file",
     reason: "file-not-downloaded",
-    detail: "pdf-file-not-available",
+    detail: states.get(key)?.remote?.jobId
+      ? "resume-waiting-file"
+      : "pdf-file-not-available",
     progress: undefined,
   });
   const previous = waitingAttempts.get(key) ?? 0;
@@ -1323,6 +1366,7 @@ async function applyParseFailure(
       keepOld = false;
     }
   }
+  if (states.get(key) !== previous) return;
   if (keepOld && previous) {
     patchState(key, {
       status: staleStatusFor(
@@ -1473,11 +1517,11 @@ async function handleDeleted(ids: number[], extraData?: Record<string, any>) {
     hostedItemIDToSource.delete(id);
     if (sourceKey || extraKey) {
       for (const row of states.values()) {
-        const matchesSource = sourceKey && row.attachmentKey === sourceKey;
+        const matchesSource = row.key === sourceKey;
         const matchesHosted =
           extraKey &&
           row.hostedAttachmentKey === extraKey &&
-          (extraLibraryID === undefined || row.libraryID === extraLibraryID);
+          row.libraryID === extraLibraryID;
         if (!matchesSource && !matchesHosted) continue;
         if (row.hostedAttachmentKey) {
           patchState(row.key, {
@@ -1493,13 +1537,15 @@ async function handleDeleted(ids: number[], extraData?: Record<string, any>) {
 async function cleanupDeletedSource(key: string) {
   const row = states.get(key);
   if (!row) return;
+  cancel(key);
   states.delete(key);
-  itemIDToStateKey.delete(stateKeyToItemID(key));
+  jobOptions.delete(key);
+  waitingAttempts.delete(key);
   for (const [itemID, mapped] of itemIDToStateKey) {
     if (mapped === key) itemIDToStateKey.delete(itemID);
   }
   for (const [hostedID, sourceKey] of hostedItemIDToSource) {
-    if (sourceKey === row.attachmentKey) hostedItemIDToSource.delete(hostedID);
+    if (sourceKey === key) hostedItemIDToSource.delete(hostedID);
   }
   if (row.hostedAttachmentKey) {
     try {
@@ -1512,10 +1558,15 @@ async function cleanupDeletedSource(key: string) {
           row.libraryID,
           row.hostedAttachmentKey,
         ));
-      if (hosted) {
+      if (hosted && !hosted.deleted) {
         const read = await readHostedAttachment(hosted);
-        if (read && read.meta.sourceKey === row.attachmentKey) {
-          await hosted.eraseTx();
+        // An edited Markdown attachment is no longer disposable generated data.
+        if (
+          read &&
+          !read.userModified &&
+          read.meta.sourceKey === row.attachmentKey
+        ) {
+          await Zotero.Items.trashTx([hosted.id]);
         }
       }
     } catch (error) {
@@ -1526,12 +1577,6 @@ async function cleanupDeletedSource(key: string) {
   scheduleSave();
 }
 
-function stateKeyToItemID(key: string): number {
-  for (const [itemID, mapped] of itemIDToStateKey) {
-    if (mapped === key) return itemID;
-  }
-  return -1;
-}
 /** Remove terminal rows only; generated attachments remain available for discovery. */
 export function clearFinishedStates(): number {
   let count = 0;
@@ -1541,6 +1586,7 @@ export function clearFinishedStates(): number {
     states.delete(key);
     jobOptions.delete(key);
     clearWaitingTimer(key);
+    waitingAttempts.delete(key);
     count++;
   }
   if (count) {

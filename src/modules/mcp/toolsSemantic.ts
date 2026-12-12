@@ -337,23 +337,35 @@ export function createSemanticTools(
           (it.isRegularItem?.() || (it.isPDFAttachment?.() && !it.parentKey)),
       );
       // When indexing a library/collection without explicit itemKeys and
-      // without `force`, prioritize unindexed items first so repeated batched
-      // calls advance cleanly past `maxItems` across large libraries.
+      // without `force`, prioritize unindexed AND stale/changed items ahead of
+      // up-to-date items so repeated batched calls advance across the whole
+      // library and never miss changed tail entries.
       let ordered = eligible;
-      let unindexedRemaining: number | undefined;
+      let unindexedCandidates: number | undefined;
+      let staleCandidates: number | undefined;
+      let pendingWorkCount: number | undefined;
       if (!itemKeys?.length && !force) {
-        const indexedKeys = await store.getIndexedItemKeys(libraryID);
-        const unindexed: Zotero.Item[] = [];
-        const alreadyIndexed: Zotero.Item[] = [];
-        for (const it of eligible) {
-          if (indexedKeys.has(`${it.libraryID}/${it.key}`)) {
-            alreadyIndexed.push(it);
-          } else {
-            unindexed.push(it);
+        if (typeof store.prioritizeCandidates === "function") {
+          const plan = await store.prioritizeCandidates(eligible);
+          ordered = plan.ordered;
+          unindexedCandidates = plan.unindexedCount;
+          staleCandidates = plan.staleCount;
+          pendingWorkCount = plan.unindexedCount + plan.staleCount;
+        } else {
+          const indexedKeys = await store.getIndexedItemKeys(libraryID);
+          const unindexed: Zotero.Item[] = [];
+          const alreadyIndexed: Zotero.Item[] = [];
+          for (const it of eligible) {
+            if (indexedKeys.has(`${it.libraryID}/${it.key}`)) {
+              alreadyIndexed.push(it);
+            } else {
+              unindexed.push(it);
+            }
           }
+          ordered = [...unindexed, ...alreadyIndexed];
+          unindexedCandidates = unindexed.length;
+          pendingWorkCount = unindexed.length;
         }
-        ordered = [...unindexed, ...alreadyIndexed];
-        unindexedRemaining = Math.max(0, unindexed.length - maxItems);
       }
       const batch = ordered.slice(0, maxItems);
       const summary = await store.indexItems({ items: batch, force });
@@ -362,9 +374,11 @@ export function createSemanticTools(
         action: "index",
         libraryID,
         ...summary,
+        ...(unindexedCandidates !== undefined ? { unindexedCandidates } : {}),
+        ...(staleCandidates !== undefined ? { staleCandidates } : {}),
         remainingCandidates:
-          unindexedRemaining !== undefined
-            ? unindexedRemaining
+          pendingWorkCount !== undefined
+            ? Math.max(0, pendingWorkCount - batch.length)
             : Math.max(0, ordered.length - batch.length),
       });
     },

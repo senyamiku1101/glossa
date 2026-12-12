@@ -2257,10 +2257,10 @@ function multiParagraph(input: MultiInput): MultiOutcome {
   const positions: Array<{ page: number; index: number }> = [];
   for (const page of order) {
     pages.get(page)!.stream.forEach((text, index) => {
-      for (const char of text) {
-        joined += char;
-        positions.push({ page, index });
-      }
+      // indexOf and wanted.length count UTF-16 code units, not code points.
+      joined += text;
+      const position = { page, index };
+      for (let i = 0; i < text.length; i++) positions.push(position);
     });
   }
   const occurrences: number[] = [];

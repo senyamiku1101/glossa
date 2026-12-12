@@ -419,6 +419,9 @@ function createVirtualDevice({ sep, dataDir, md5ByPath = new Map() }) {
     },
     Items: {
       get: (id) => itemsById.get(id),
+      trashTx: async (ids) => {
+        for (const id of ids) itemsById.get(id).deleted = true;
+      },
       getAsync: async (ids) => ids.map((id) => itemsById.get(id)),
       getByLibraryAndKey: (libId, key) => itemsByLibKey.get(`${libId}:${key}`),
       getByLibraryAndKeyAsync: async (libId, key) =>
@@ -500,6 +503,7 @@ function createVirtualDevice({ sep, dataDir, md5ByPath = new Map() }) {
     writeText,
     readBytes,
     readText,
+    items: Zotero.Items,
     registerLibrary,
     makeParent,
     makeAttachment,
@@ -670,7 +674,7 @@ function createVirtualDevice({ sep, dataDir, md5ByPath = new Map() }) {
     "expected body.md + 1 asset + glossa-blocks.json",
   );
 
-  linux.makeAttachment({
+  const hostedLinux = linux.makeAttachment({
     key: hostedKey,
     libraryID: 1,
     parentItem: parentLinux,
@@ -716,6 +720,18 @@ function createVirtualDevice({ sep, dataDir, md5ByPath = new Map() }) {
   assert(linkedLayout && linkedLayout.fresh);
   assert.equal(linkedLayout.blocks.length, 2);
 
+  // A user's text edits invalidate the original text and offsets in the layout.
+  const original = linux.readText(layout.bodyPath);
+  linux.writeText(
+    layout.bodyPath,
+    original.replace("Pressure coefficient", "Edited value"),
+  );
+  const edited = await linuxStore.readPreparedLayout(pdfLinux);
+  assert.equal(edited.userModified, true);
+  assert.match(edited.markdown, /Edited value/);
+  assert.equal(edited.blocks.length, 0);
+  linux.writeText(layout.bodyPath, original);
+
   // Modified PDF (wrong md5) must be detected as stale!
   linuxMd5Map.set(linuxPdfPath, "ffffffffffffffffffffffffffffffff");
   // Bump mtime so the in-memory md5 fallback cache re-reads the updated file.
@@ -734,6 +750,21 @@ function createVirtualDevice({ sep, dataDir, md5ByPath = new Map() }) {
   const fallbackLayout = await linuxStore.readPreparedLayout(pdfLinux);
   assert(fallbackLayout && fallbackLayout.fresh);
   assert.equal(fallbackLayout.blocks.length, 0);
+
+  const trash = linux.items.trashTx;
+  linux.items.trashTx = async () => {
+    throw new Error("delete failed");
+  };
+  await assert.rejects(linuxStore.deleteBodyForPDF(pdfLinux), /delete failed/);
+  linux.items.trashTx = trash;
+  assert.equal(await linuxStore.deleteBodyForPDF(pdfLinux), true);
+  assert.equal(hostedLinux.deleted, true);
+  assert.equal(linux.items.get(hostedLinux.id), hostedLinux);
+  assert.equal(
+    await linuxStore.findHostedAttachment(pdfLinux, hostedKey),
+    undefined,
+  );
+  assert.equal(await linuxStore.deleteBodyForPDF(pdfLinux), false);
 }
 
 // ---- 3. Zero-cost startup backfill for pre-v0.3.1 papers ----
@@ -900,12 +931,28 @@ function createVirtualDevice({ sep, dataDir, md5ByPath = new Map() }) {
   );
 
   let idx = journal.upsertCacheIndex(undefined, matchingEntry);
+  await journal.saveCacheIndex(idx);
+  const legacyLayout = await store.readPreparedLayout(pdf1);
+  assert.equal(legacyLayout.markdown, hostedMd);
+  assert.equal(legacyLayout.blocks[0].assetPath, flatChart);
+  assert.equal(
+    legacyLayout.markdown.slice(
+      legacyLayout.blocks[1].mdStart,
+      legacyLayout.blocks[1].mdEnd,
+    ),
+    "Done.",
+  );
   idx = journal.upsertCacheIndex(idx, {
     ...wrongEntry,
     updatedAt: matchingEntry.updatedAt + 5000,
   });
   idx = journal.upsertCacheIndex(idx, roEntry);
   await journal.saveCacheIndex(idx);
+
+  // A newer conversion of the same PDF must not replace the hosted version.
+  const preBackfill = await store.readPreparedLayout(pdf1);
+  assert.equal(preBackfill.markdown, hostedMd);
+  assert.equal(preBackfill.blocks.length, 0);
 
   // Run backfill #1.
   const count1 = await store.backfillHostedBlocksFromCacheOnce();

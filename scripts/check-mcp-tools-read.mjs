@@ -364,12 +364,14 @@ const PREPARED_MD_1 = [
 ].join("\n");
 
 let mockHasBBT = true;
+let markdownFresh = true;
 
 const readTools = toolsReadMod.createReadTools({
   findPreparedBody: async (pdf) =>
     pdf.key === "PDF00001"
       ? {
           attachment: hostedMd1,
+          fresh: markdownFresh,
           meta: {
             status: "done",
             parser: "paddleocr-cloud",
@@ -382,6 +384,7 @@ const readTools = toolsReadMod.createReadTools({
     pdf.key === "PDF00001"
       ? {
           markdown: PREPARED_MD_1,
+          fresh: markdownFresh,
           meta: {
             status: "done",
             parser: "paddleocr-cloud",
@@ -553,6 +556,16 @@ assert.ok(listed.every((t) => t.annotations?.readOnlyHint === true));
   assert.ok(
     rawFallback.payload.data.documents[0].content.includes("Raw garbled"),
   );
+
+  markdownFresh = false;
+  const stale = await callTool("item_content", { itemKey: "ITEM0001" });
+  assert.equal(stale.payload.data.documents[0].source, "zotero-pdf");
+  const cached = await callTool("fulltext_search", { query: "Raw garbled" });
+  assert.equal(cached.payload.data.results[0].source, "zotero-fulltext");
+  const stats = await callTool("fulltext_search", { action: "stats" });
+  assert.equal(stats.payload.data.glossaMarkdownReady, 0);
+  assert.equal(stats.payload.data.zoteroFulltextCachedOnly, 2);
+  markdownFresh = true;
 
   // Standalone PDF without cache falls back to PDFWorker
   const orphan = await callTool("item_content", { itemKey: "STDPDF01" });

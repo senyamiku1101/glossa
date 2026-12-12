@@ -110,6 +110,17 @@ for (const read of [
     "never silently skip a middle paragraph",
   );
 }
+// A supplementary-plane character occupies two UTF-16 search offsets.
+const astralItems = [
+  { ...items[0], str: "𠮷" + items[0].str },
+  ...items.slice(1),
+];
+assert.equal(
+  paragraphFromLayout(astralItems, paragraphs.slice(1).flat().join(" "), 595)
+    .text,
+  full(1, 3),
+);
+
 // A native selection containing repeated words is resolved by its PDF position.
 const repeatedItems = [
   ...items,

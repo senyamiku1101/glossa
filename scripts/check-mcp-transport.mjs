@@ -7,6 +7,61 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
+import { runInNewContext } from "node:vm";
+
+// Simulate Gecko delivering callbacks from the old listener after a restart.
+{
+  const source = await readFile(
+    new URL("../src/modules/mcp/httpServer.ts", import.meta.url),
+    "utf8",
+  );
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  });
+  const sockets = [];
+  const exports = {};
+  runInNewContext(outputText, {
+    exports,
+    require: () => ({}),
+    Ci: {},
+    ztoolkit: { log() {} },
+    Cc: {
+      "@mozilla.org/network/server-socket;1": {
+        createInstance() {
+          const socket = {
+            init() {},
+            asyncListen(listener) {
+              this.listener = listener;
+            },
+            close() {},
+          };
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    },
+  });
+  const server = new exports.McpHttpServer(() => {});
+  server.start(23121);
+  server.start(23122);
+  const [old, current] = sockets;
+  old.listener.onStopListening(old, 0);
+  assert.equal(server.port, 23122);
+  assert.equal(server.isRunning, true);
+  let closed = false;
+  await old.listener.onSocketAccepted(old, {
+    close() {
+      closed = true;
+    },
+  });
+  assert.equal(closed, true);
+  current.listener.onStopListening(current, 0);
+  assert.equal(server.isRunning, false);
+  server.stop();
+}
 
 async function load(path) {
   const source = await readFile(new URL(`../${path}`, import.meta.url), "utf8");

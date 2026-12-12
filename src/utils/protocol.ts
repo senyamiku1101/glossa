@@ -1315,12 +1315,31 @@ export function parseEmbeddings(json: unknown, expected: number): number[][] {
   if (!Array.isArray(data) || data.length !== expected) {
     throw new Error("Embedding API returned no vectors.");
   }
-  return [...data]
-    .sort((a, b) => (a?.index ?? 0) - (b?.index ?? 0))
-    .map((row) => {
-      if (!Array.isArray(row?.embedding)) {
-        throw new Error("Embedding API returned no vectors.");
-      }
-      return row.embedding as number[];
-    });
+  const vectors: number[][] = new Array(expected);
+  const indexed = data.some((row) => row?.index !== undefined);
+  const dim = data[0]?.embedding?.length;
+  for (const [position, row] of data.entries()) {
+    const index = indexed ? row?.index : position;
+    if (
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= expected ||
+      vectors[index]
+    ) {
+      throw new Error("Embedding API returned invalid vector indices.");
+    }
+    const vector = row?.embedding;
+    if (
+      !Array.isArray(vector) ||
+      !dim ||
+      vector.length !== dim ||
+      !vector.every(Number.isFinite)
+    ) {
+      throw new Error(
+        "Embedding API returned invalid or inconsistent vectors.",
+      );
+    }
+    vectors[index] = vector;
+  }
+  return vectors;
 }

@@ -336,7 +336,11 @@ export async function embedTexts(
         { cause: error },
       );
     }
-    vectors.push(...parseEmbeddings(res.response, batch.length));
+    const parsed = parseEmbeddings(res.response, batch.length);
+    if (vectors.length && parsed[0].length !== vectors[0].length) {
+      throw new Error("Embedding dimension changed between batches.");
+    }
+    vectors.push(...parsed);
   }
   return vectors;
 }
