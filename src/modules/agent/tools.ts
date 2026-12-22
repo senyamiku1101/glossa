@@ -219,7 +219,7 @@ function getBaseTools(): Map<string, McpToolDef> {
 function getWriteTools(): Map<string, McpToolDef> {
   if (!cachedWriteTools) {
     const map = new Map<string, McpToolDef>();
-    for (const tool of createWriteTools()) {
+    for (const tool of createWriteTools({}, "agent")) {
       if (isAgentWriteTool(tool.name)) map.set(tool.name, tool);
     }
     for (const tool of createGlossaTools()) {
@@ -845,6 +845,8 @@ export async function createAgentToolbox(
       ...DEFAULT_MCP_PERMISSIONS,
       semanticEnabled: briefing.semantic.indexedItems > 0,
       writeEnabled: writePolicy.enabled,
+      notes: writePolicy.enabled,
+      imports: writePolicy.enabled,
       notesAndTags: writePolicy.enabled,
       collections: writePolicy.enabled,
       itemsAndTrash: writePolicy.enabled,

@@ -52,7 +52,7 @@ Zotero 7, 8, 9 and 10 (`strict_min_version` 7.0, `strict_max_version` 10.*). Any
 - **Built-in Zotero Research Agent (0.4.0)**: toggle **Agent** right in the composer to run a multi-step streaming tool-calling Agent across OpenAI Responses, Anthropic Messages, and OpenAI Chat Completions (with an optional dedicated Agent profile and configurable step cap). Ask Glossa to trace a concept across an entire paper (`body_search`, `body_get`, `body_blocks` with multimodal figures), match a paper's bibliography against your library (`references_match`), find semantically similar papers, or organize notes, tags, collections, and citations. Every Zotero write pauses for inline preview and per-item approval, and page citations bind to the originating paper (`glossa://item/...?...page=N`).
 - **Persistent global dock & WYSIWYG cross-paper grounding (0.4.0)**: a unified, resizable Glossa dock sits cleanly beside Zotero's native right sidebar across both the main library and PDF reader tabs—switching tabs never interrupts an active conversation. Pin multiple papers, collections, or libraries via `+ Scope`; each turn records its exact `<turn_context>` anchor and clickable source badge so cross-paper follow-ups stay accurate without silent auto-linking.
 - **Live Context Occupancy & Context Inspector (0.4.0)**: a compact token pill in the composer tracks live API `usage` (or local estimates) and expands into a full per-turn breakdown of system prompt, tool schema costs, history window trimming, staged drafts, and multi-round tool payloads.
-- **Built-in local MCP server (0.3.0 / 0.4.0)**: connect external AI agents (Antigravity, Claude Desktop / Code, Cursor, Gemini CLI, Cherry Studio, etc.) directly to Zotero and Glossa over local Streamable HTTP (`http://127.0.0.1:23121/mcp`) with zero external processes or native binaries. Includes 36 orthogonal tools covering library/fulltext/annotation search, batch reference matching (`references_match`), intra-paper Markdown/PDF search (`body_search`), collections, CSL/BibTeX export, double-gated write operations (off by default, trash-only), Glossa-exclusive paginated Markdown outlines, native MCP multimodal figure/table images (`blocks.json`), OCR queue control, saved sessions/glossary/board access, and local library-wide semantic search reusing Glossa's Embedding config. Configure and copy ready-to-paste client snippets in **Settings → Glossa → MCP server**.
+- **Local MCP server**: connect external agents over Streamable HTTP (`http://127.0.0.1:23121/mcp`). **Settings → Glossa → MCP server** provides client snippets, a compact Research mode (9–12 tools) and the original Full mode (up to 36 tools).
 - **Keyboard shortcut**: `Ctrl+/` toggles the same Glossa dock in the library and PDF reader. It replaces the former item-pane section and floating chat.
 - **Session history**: a full-height history view with search and recent chats for the current paper; create, switch, rename, delete, or save a conversation as a Zotero note
 - **Multi-context workbench**: stage PDF excerpts, full paragraphs, figures, tables and equations together in the dock. In direct chat, **+ Search full paper** can supplement staged excerpts with retrieved passages. With no staged excerpts, **Use current paper** switches between paper-grounded Q&A and plain chat. Agent mode may retrieve additional material via tools.
@@ -73,6 +73,27 @@ Zotero 7, 8, 9 and 10 (`strict_min_version` 7.0, `strict_max_version` 10.*). Any
 - API keys stored in Zotero's login manager, never in `prefs.js`
 
 Existing single-conversation files migrate automatically. An untouched `.v1.bak` backup is kept alongside each migrated file before it is updated. New conversation starts a separate session without deleting history.
+
+## External MCP tools
+
+Research is the default when MCP is enabled. The nine read tools work without another MCP server:
+
+- `items_search` searches local metadata or `fulltext`; `item_get` returns a summary and PDF keys (`detail: "full"` for full metadata and note previews). `collections_list` finds existing collection keys. `annotations_query` reads highlights and notes.
+- `library_match` checks up to 120 DOI, arXiv, ISBN or title strings or structured references against Zotero in input order. For example, pass identifiers discovered with academic-lite to `library_match`, then read the matching local PDFs. Check uncertain candidates before importing.
+- `body_search` locates passages. `body_get` reads a paper or PDF key by page, with `outlineOnly` or `tail` available. The default body budget is 10,000 characters. Continue with the same page range and `offset: nextOffset`. `body_blocks` treats empty `types` and `blockIndices` arrays as omitted; request images explicitly with `includeImages: true`.
+- `bibliography_export` defaults to BibTeX. Set `style: "ieee"` for an installed CSL style, optionally `mode: "citation"` for in-text citations or `format: "html"` for HTML. Explicit `bibtex`, `biblatex`, `csljson` and `cslyaml` formats ignore `style` and `mode`, including client-supplied defaults.
+
+Enable semantic search for `semantic_search` with either `query` or a seed `itemKey`. Build the index under **Research Agent**. Writes require the master switch and independent opt-ins: `item_import` skips duplicates and can file new items in an existing `collectionKey` (`dryRun: true` previews); `note_write` creates a Markdown child note from `parentKey` and `content`. Moving existing papers, updating metadata and trashing items are not available in Research mode.
+
+**PDFs come from the external agent, not Zotero.** Enable both metadata import and local PDF access. Pass one absolute local `pdfPath` per call, accessible on the Zotero host, with exactly one of:
+
+- `metadata`: Zotero fields (`title` required, `itemType` defaults to `journalArticle`, optional `DOI`, `date`, `publicationTitle`, `creators`, etc.). This path uses the supplied metadata directly, without online lookup.
+- `parentKey`: attach a missing PDF to an existing item without changing its metadata or collections.
+- `identifiers: ["…"]`: resolve metadata only for one identifier. Without a file, up to 20 identifiers can be resolved per call. Attachment downloads are disabled.
+
+The file is copied, not linked. Existing PDFs are skipped. A title-only duplicate requires confirmation by `parentKey`. If copying fails after saving metadata, use the returned `itemKey` as `parentKey` to retry. New PDFs enter Glossa's existing Markdown queue when body preparation and automatic conversion are enabled; this can send the PDF to the configured parser. Check `item_get` for `pdfKeys`, `glossaBodyReady` and available `markdownTasks`.
+
+**Upgrading:** Full mode restores the original tool names and management tools, subject to permissions. The same import rules apply to `item_import_identifier`; `saveAttachments: true` is no longer supported. Review previously enabled groups before switching. Notes and imports require separate authorization. Refresh the client's tools or reconnect after switching modes or permissions; calls are checked immediately. The built-in Agent retains its own approval policy.
 
 ## Install for development
 
@@ -133,12 +154,48 @@ See [PRINCIPLES.md](PRINCIPLES.md).
 - **内置 Zotero 科研 Agent（0.4.0）**：在输入框一键切换 **Agent** 模式，支持 OpenAI Responses、Anthropic Messages 与 OpenAI Chat 三协议多步流式工具调用（可单独指定 Agent 配置档与最大步数）。可在 Zotero 内直接完成全文主题检索归纳（`body_search`/`body_get`/`body_blocks` 读图）、参考文献批量查库比对（`references_match`）、库内相似文献语义/全文发现，以及受控写库（所有写操作均先以结构化卡片内联预览并逐项确认）。回答中的页码引用自动绑定源文献，切换标签页后仍精准跳回原 PDF 对应页。
 - **全局持久 Agent 停靠栏与跨文献「所见即所得」上下文（0.4.0）**：在 Zotero 主界面与各 PDF 阅读页间共享同一个可拖拽宽度的右侧停靠工作区，切换文献或返回主界面均不打断对话。支持通过「+ 范围」同时固定多篇文献、多个分类或多个文库；每轮对话记录不可变上下文锚点与来源标签，跨文献追问不串台、不越权自动关联。
 - **实时上下文占用与明细面板（0.4.0）**：输入框实时显示当前上下文 token 占用（优先展示服务商返回 `usage`），点击可展开查看系统提示词、工具声明、历史窗口裁剪、当前草稿以及每一轮对话/每次工具调用的详细构成。
-- 内置本地 MCP 服务（0.3.0 / 0.4.0）：在「设置 → Glossa → MCP 服务」一键开启后，直接以本机回环 Streamable HTTP（默认 `http://127.0.0.1:23121/mcp`，无独立进程、无原生二进制）向 Antigravity、Claude、Cursor、Gemini CLI、Cherry Studio 等外部 Agent 开放 36 个正交工具——涵盖文献/全文/批注/分类/引用检索、单篇正文页码检索（`body_search`）、参考文献批量查库（`references_match`）、默认关闭的双层门控分组写入（禁止永久删除）、Glossa 专属多模态图表原图直出与目录/队列/会话/术语库/看板互通，以及直接复用「嵌入」页配置的本地全库语义检索；内置六大客户端一键配置生成器。
+- **本地 MCP 服务**：在「设置 → Glossa → MCP 服务」开启，复制客户端配置，通过本机 Streamable HTTP（默认 `http://127.0.0.1:23121/mcp`）连接外部 AI。默认使用研究模式（9–12 个工具），也可切换为完整模式（最多 36 个工具）。
 - 使用你自己的 API Key（支持 OpenAI Chat / Responses 与 Anthropic 协议，兼容视觉多模态并自动文本降级）。密钥存放在 Zotero 登录管理器里，不写入 `prefs.js`。
 - 每篇文献可保留多个会话；每条回答卡片都支持复制、加入看板、删除，以及卡片右上角按需展开「思考」与「上下文」。看板以暖色便利贴样式贴在会话区顶部，支持 Markdown 渲染与一键重新加入会话。
 - 划词弹窗将「翻译」「整段」「加入会话」和术语库按钮直接并排在 Zotero 高亮色块右侧：译文在弹框内直接流式显示，支持审校模型精译并一键保存为 Zotero 原生高亮批注；悬停在已识别的图、表、公式上可一键「加入会话」或「一键批注」。
 - 多上下文会话工作台：支持连续添加多段文字、多张图表与公式统一提问。直接对话可用「+ 附带全文检索」补充摘录；Agent 模式还可以通过工具检索其他资料。
 - 旧版记录自动迁移，原文件保留为同目录下的 `.v1.bak` 备份。
+
+### 外部 MCP 工具
+
+研究模式默认开放 9 个只读工具，可独立使用，无需安装其他 MCP：
+
+- **查库**：`items_search` 搜索元数据或用 `fulltext` 搜正文；`item_get` 查看条目概况与 PDF 键，`detail: "full"` 展开完整元数据与笔记预览。`collections_list` 查已有分类，`annotations_query` 读高亮、批注和笔记。
+- **查重**：将 academic-lite 等来源的 DOI、arXiv、ISBN、标题字符串或结构化参考文献交给 `library_match`，每批最多 120 条。按输入顺序返回匹配、PDF 与 Markdown 状态。疑似匹配请先核实。
+- **阅读**：`body_search` 定位原文，`body_get` 用条目键或 PDF 键按页读取，可用 `outlineOnly` 只查目录或用 `tail` 读取末尾。正文默认最多 10,000 字符，需续读时保持页码范围不变，将 `nextOffset` 作为下次的 `offset`。`body_blocks` 查看图表和公式，`types`、`blockIndices` 为空数组时等同于省略该筛选条件，按需设 `includeImages: true` 读取原图。
+- **引用**：`bibliography_export` 默认导出 BibTeX；用 `style: "ieee"` 等已安装的 CSL 样式生成参考文献，可加 `mode: "citation"` 生成文内引用，或 `format: "html"` 输出 HTML。明确指定 `bibtex`、`biblatex`、`csljson` 或 `cslyaml` 时，忽略客户端附带的 `style` 和 `mode`。
+
+可另开 3 项能力：在「科研 Agent」页建好索引并开启 MCP 语义检索后，用 `semantic_search` 按 `query` 或种子论文 `itemKey` 检索。开启写入总开关后，可独立授权 `item_import` 跳过重复条目、将新文献导入已有 `collectionKey`（`dryRun: true` 只预览），以及 `note_write` 用 `parentKey` 和 `content` 新建 Markdown 子笔记。研究模式不能移动已有文献、修改元数据或移入回收站。
+
+**PDF 由外部 Agent 下载，Zotero 不负责下载。** 在 MCP 写入权限中勾选「导入文献元数据」和「允许文献导入工具读取并附加外部 Agent 指定的本地 PDF」。每次传入一个 Zotero 所在电脑可访问的绝对路径 `pdfPath`，配合以下三种方式之一：
+
+- `metadata`：直接使用外部提供的元数据，不联网查元数据。必填 `title`，可传 `itemType`（默认 `journalArticle`）、`DOI`、`date`、`publicationTitle`、`creators` 等；也支持 `doi`、`year`、`venue`、`abstract` 和 `authors` 字符串数组。
+- `parentKey`：给已有条目补充 PDF，不改元数据、不移动分类。
+- `identifiers: ["…"]`：按一个标识符在线解析元数据，不下载附件。不附带文件时仍可一次查最多 20 个标识符。
+
+例如，外部 Agent 下载完 PDF 后调用 `item_import`：
+
+```json
+{
+  "metadata": {
+    "title": "Example paper",
+    "DOI": "10.1234/example",
+    "date": "2026",
+    "creators": [{ "firstName": "Jane", "lastName": "Doe" }]
+  },
+  "pdfPath": "D:\\Papers\\example.pdf",
+  "collectionKey": "ABCD1234"
+}
+```
+
+PDF 复制入库，不移动源文件。已有 PDF 时跳过；只按标题命中时先核对，再用 `parentKey` 补附件。若已保存元数据但复制失败，使用 `partial` 结果里的 `itemKey` 作为 `parentKey` 重试。在「论文正文」启用正文准备和「新导入 PDF 自动转换」并配置好解析服务后，新增 PDF 会进入自动转换队列，可能上传到所选服务。`item_get` 可检查 `pdfKeys`、`glossaBodyReady` 及已有的 `markdownTasks` 状态。
+
+**升级提示**：完整模式恢复原工具名和管理工具，仍受权限限制。`item_import_identifier` 也采用上述导入规则，不再支持 `saveAttachments: true`。切换前请核对旧的管理权限；两种模式均需单独授权笔记和导入。切换模式或权限后，服务端立即按新配置检查调用，客户端请刷新工具列表或重连。内置科研 Agent 的审批设置独立不变。
 
 ### 安装与更新
 

@@ -254,6 +254,22 @@ function getPdfAttachmentsForItem(item: Zotero.Item): Zotero.Item[] {
   );
 }
 
+// Check readiness on the returned page only; skip the detailed layout scan.
+async function itemReadiness(item: Zotero.Item, deps: ReadToolDeps) {
+  const pdfs = getPdfAttachmentsForItem(item);
+  for (const pdf of pdfs) {
+    try {
+      const body = await deps.findPreparedBody(pdf);
+      if (body && body.fresh !== false) {
+        return { hasPdf: true, glossaBodyReady: true };
+      }
+    } catch {
+      // An unavailable attachment must not hide the rest of the search page.
+    }
+  }
+  return { hasPdf: pdfs.length > 0, glossaBodyReady: false };
+}
+
 async function inspectGlossaBody(
   pdf: Zotero.Item,
   deps: ReadToolDeps,
@@ -368,7 +384,7 @@ function findStyleByIdOrName(input: string | undefined): any {
   throw new McpToolError(
     "NOT_FOUND",
     `Citation style not found: ${target}`,
-    "Use citation_styles_list to inspect available style IDs.",
+    "Use an installed Zotero CSL style name or ID.",
   );
 }
 
@@ -480,7 +496,7 @@ export function createReadTools(
       },
       additionalProperties: false,
     },
-    async handler(args) {
+    async handler(args, ctx) {
       const libraryID = resolveLibraryID(args);
       const query = optString(args, "query");
       const title = optString(args, "title");
@@ -624,18 +640,23 @@ export function createReadTools(
         }
       });
 
-      const page = scored.slice(offset, offset + limit).map((entry) => ({
-        ...serializeItemSummary(entry.item, detail),
-        ...(query ? { score: entry.score } : {}),
-        ...(entry.fulltextSnippet
-          ? {
-              fulltextMatch: {
-                source: entry.fulltextSource,
-                snippet: entry.fulltextSnippet,
-              },
-            }
-          : {}),
-      }));
+      const page = [];
+      for (const entry of scored.slice(offset, offset + limit)) {
+        const summary = serializeItemSummary(entry.item, detail);
+        if (ctx?.mode === "research") {
+          const doi = safeField(entry.item, "DOI");
+          if (doi) summary.DOI = doi;
+          Object.assign(summary, await itemReadiness(entry.item, deps));
+        }
+        if (query) summary.score = entry.score;
+        if (entry.fulltextSnippet) {
+          summary.fulltextMatch = {
+            source: entry.fulltextSource,
+            snippet: entry.fulltextSnippet,
+          };
+        }
+        page.push(summary);
+      }
 
       return jsonToolResult(
         { items: page },
@@ -665,7 +686,7 @@ export function createReadTools(
       required: ["itemKey"],
       additionalProperties: false,
     },
-    async handler(args) {
+    async handler(args, ctx) {
       const libraryID = resolveLibraryID(args);
       const itemKey = reqString(args, "itemKey");
       const detail = optDetail(args, "full");
@@ -678,6 +699,26 @@ export function createReadTools(
       }
 
       const data = serializeItemSummary(item, detail);
+
+      if (ctx?.mode === "research" && detail !== "full") {
+        const pdfs = getPdfAttachmentsForItem(item);
+        data.pdfKeys = pdfs.map((pdf) => pdf.key);
+        Object.assign(data, await itemReadiness(item, deps));
+        const tasks = pdfs.flatMap((pdf) => {
+          const state = deps.getStateForPDF(pdf);
+          return state
+            ? [{ pdfKey: pdf.key, status: state.status, reason: state.reason }]
+            : [];
+        });
+        if (tasks.length) data.markdownTasks = tasks;
+        if (
+          detail === "standard" &&
+          safeField(item, "abstractNote").length > 400
+        ) {
+          data.abstractTruncated = true;
+        }
+        return jsonToolResult(data);
+      }
 
       if (item.isRegularItem?.()) {
         const attachments = getChildItems(item.getAttachments?.());
@@ -1375,7 +1416,7 @@ export function createReadTools(
       },
       additionalProperties: false,
     },
-    async handler(args) {
+    async handler(args, ctx) {
       const libraryID = resolveLibraryID(args);
       const itemKeys = optStringArray(args, "itemKeys");
       const annotationKeys = optStringArray(args, "annotationKeys");
@@ -1456,7 +1497,8 @@ export function createReadTools(
           }
         }
       } else {
-        const all = await Zotero.Items.getAll(libraryID, true, false);
+        // Notes and PDF annotations are child items, not top-level papers.
+        const all = await Zotero.Items.getAll(libraryID, false, false);
         for (const it of all) {
           if (!it || (it as any).deleted) continue;
           if (!it.isAnnotation?.() && !it.isNote?.()) continue;
@@ -1472,10 +1514,16 @@ export function createReadTools(
       }> = [];
 
       for (const entry of pool) {
-        const serialized = serializeAnnotation(entry.ann, detail, {
-          parentItemKey: entry.parentItemKey,
-          parentTitle: entry.parentTitle,
-        });
+        // A short preview must not exclude matches later in the note.
+        const preview = ctx?.mode === "research" && detail !== "full";
+        const serialized = serializeAnnotation(
+          entry.ann,
+          preview ? "full" : detail,
+          {
+            parentItemKey: entry.parentItemKey,
+            parentTitle: entry.parentTitle,
+          },
+        );
         const type = String(serialized.type || "").toLowerCase();
         const color = String(serialized.color || "").toLowerCase();
         const entryTags = ((serialized.tags as string[]) || []).map((t) =>
@@ -1506,6 +1554,18 @@ export function createReadTools(
           serialized.score = score;
         }
 
+        if (preview) {
+          const max = detail === "compact" ? 200 : 800;
+          for (const key of ["text", "comment"]) {
+            const value = serialized[key];
+            if (typeof value === "string" && value.length > max) {
+              serialized[key] = value.slice(0, max);
+              serialized.truncated = true;
+            }
+          }
+          delete serialized.sortIndex;
+          if (detail === "compact") delete serialized.dateModified;
+        }
         matched.push({
           row: serialized,
           score,
@@ -1813,7 +1873,7 @@ export function createReadTools(
       required: ["references"],
       additionalProperties: false,
     },
-    async handler(args) {
+    async handler(args, ctx) {
       const rawRefs = args["references"];
       if (!Array.isArray(rawRefs) || rawRefs.length === 0) {
         throw new McpToolError(
@@ -1907,20 +1967,8 @@ export function createReadTools(
           let cached = readinessCache.get(comp);
           if (!cached) {
             const zItem = itemByComposite.get(comp);
-            const pdfs = zItem ? getPdfAttachmentsForItem(zItem) : [];
-            let ready = false;
-            for (const pdf of pdfs) {
-              try {
-                const prepared = await deps.findPreparedBody(pdf);
-                if (prepared && prepared.fresh !== false) {
-                  ready = true;
-                  break;
-                }
-              } catch {
-                // Ignore scan errors.
-              }
-            }
-            cached = { hasPdf: pdfs.length > 0, glossaBodyReady: ready };
+            if (!zItem) return;
+            cached = await itemReadiness(zItem, deps);
             readinessCache.set(comp, cached);
           }
           summary.hasPdf = cached.hasPdf;
@@ -1935,6 +1983,31 @@ export function createReadTools(
         }
       }
 
+      if (ctx?.mode === "research") {
+        return jsonToolResult({
+          summary: batch.summary,
+          results: batch.results.map(
+            ({ index, refId, confidence, matched, match, candidates }) => ({
+              index,
+              refId,
+              matched,
+              confidence,
+              ...(match
+                ? {
+                    itemKey: match.itemKey,
+                    libraryID: match.libraryID,
+                    hasPdf: match.hasPdf,
+                    glossaBodyReady: match.glossaBodyReady,
+                    ...(confidence === "high" || confidence === "medium"
+                      ? { title: match.title }
+                      : {}),
+                  }
+                : {}),
+              candidates,
+            }),
+          ),
+        });
+      }
       return jsonToolResult(
         {
           libraryIDs,

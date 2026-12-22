@@ -1,9 +1,11 @@
 /**
- * Phase 2 permission-gated write MCP tools (10 tools across 3 write groups):
- * - notesAndTags: note_write, tags_update, item_update
+ * Permission-gated Zotero writes. Note taking and identifier imports do not
+ * require permission to edit metadata, move existing items or trash anything.
+ * - notes: note_write; imports: item_import_identifier
+ * - notesAndTags (legacy preference name): tags_update, item_update
  * - collections: collection_create, collection_update, collection_delete,
  *                collection_items_update
- * - itemsAndTrash: item_create, item_import_identifier, item_trash
+ * - itemsAndTrash: item_create, item_trash
  *
  * Every tool enforces writable library checks, safe HTML note conversion,
  * circular collection guards, and trash-only deletion (never permanent erase).
@@ -15,6 +17,7 @@ import {
 } from "../../utils/mcpProtocol";
 import { markdownToNoteHtml, plainTextToNoteHtml } from "../../utils/noteHtml";
 import { io } from "../../utils/paths";
+import { importLocalPaper } from "./localImport";
 import {
   assertLibraryWritable,
   formatCreatorObjects,
@@ -44,6 +47,7 @@ export type WriteToolDeps = {
     libraryID: number;
     parentItemID?: number;
     title?: string;
+    contentType?: string;
     collections?: number[];
     linkMode: "imported_file" | "linked_file";
   }) => Promise<Zotero.Item>;
@@ -53,7 +57,7 @@ export type WriteToolDeps = {
     rawIdentifier: string,
     options: {
       libraryID: number;
-      saveAttachments: boolean;
+      saveAttachments: false;
       save: boolean;
     },
   ) => Promise<ResolvedIdentifierResult>;
@@ -72,6 +76,7 @@ async function defaultImportFileAttachment(options: {
   libraryID: number;
   parentItemID?: number;
   title?: string;
+  contentType?: string;
   collections?: number[];
   linkMode: "imported_file" | "linked_file";
 }): Promise<Zotero.Item> {
@@ -90,6 +95,7 @@ async function defaultImportFileAttachment(options: {
   return await Zotero.Attachments.importFromFile({
     file: options.filePath,
     libraryID: options.libraryID,
+    ...(options.contentType ? { contentType: options.contentType } : {}),
     ...(options.parentItemID !== undefined
       ? { parentItemID: options.parentItemID }
       : {}),
@@ -129,7 +135,7 @@ async function defaultResolveIdentifier(
   rawIdentifier: string,
   options: {
     libraryID: number;
-    saveAttachments: boolean;
+    saveAttachments: false;
     save: boolean;
   },
 ): Promise<ResolvedIdentifierResult> {
@@ -177,14 +183,14 @@ async function defaultResolveIdentifier(
         creators: Array.isArray(item?.creators) ? item.creators : [],
       });
     });
-    await search.translate(false, false);
+    await search.translate({ libraryID: false, saveAttachments: false });
     return { identifier: rawIdentifier, items: [], preview };
   }
 
-  const saved: Zotero.Item[] = await search.translate(
-    options.libraryID,
-    options.saveAttachments,
-  );
+  const saved: Zotero.Item[] = await search.translate({
+    libraryID: options.libraryID,
+    saveAttachments: false,
+  });
   return {
     identifier: rawIdentifier,
     items: Array.isArray(saved) ? saved : [],
@@ -205,7 +211,7 @@ function normalizeIdentifierValue(value: string): string {
   return value
     .trim()
     .toLowerCase()
-    .replace(/^https?:\/\/(dx\.)?doi\.org\//, "");
+    .replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/, "");
 }
 
 function extractArxivId(value: string): string {
@@ -354,18 +360,22 @@ function collectCollectionItemIds(
 
 export function createWriteTools(
   overrides: Partial<WriteToolDeps> = {},
+  audience: "mcp" | "agent" = "mcp",
 ): McpToolDef[] {
   const deps: WriteToolDeps = { ...defaultDeps(), ...overrides };
+  // Concurrent Agent calls for the same paper must not both see a missing PDF
+  // and trigger two attachment imports (and two automatic conversions).
+  let localImportTail = Promise.resolve();
 
   // =========================================================================
-  // Group 1: notesAndTags (note_write, tags_update, item_update)
+  // Notes and metadata
   // =========================================================================
 
   const noteWrite: McpToolDef = {
     name: "note_write",
     description:
       "Create, replace, or append a Zotero note. Markdown input is safely converted to Zotero Note HTML with raw HTML escaped.",
-    writeGroup: "notesAndTags",
+    writeGroup: "notes",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -1047,7 +1057,7 @@ export function createWriteTools(
   };
 
   // =========================================================================
-  // Group 3: itemsAndTrash (item_create, item_import_identifier, item_trash)
+  // Items, identifier imports and trash
   // =========================================================================
 
   const itemCreate: McpToolDef = {
@@ -1354,8 +1364,10 @@ export function createWriteTools(
   const itemImportIdentifier: McpToolDef = {
     name: "item_import_identifier",
     description:
-      "Import literature items by identifier (DOI, arXiv ID, ISBN, PMID, ADS bibcode) via Zotero's native resolver pipeline, with duplicate checks, optional collection filing, and dryRun preview.",
-    writeGroup: "itemsAndTrash",
+      audience === "agent"
+        ? "Import metadata by identifier. Never downloads attachments."
+        : "Import metadata by identifier or supplied fields. Attach one agent-downloaded PDF to metadata, one identifier or an existing parentKey. No PDF downloads.",
+    writeGroup: "imports",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -1378,10 +1390,20 @@ export function createWriteTools(
           type: "string",
           description: "Optional collection key to file imported items into.",
         },
-        saveAttachments: {
-          type: "boolean",
-          description: "Attempt automatic attachment download (default: true).",
-        },
+        ...(audience === "mcp"
+          ? {
+              pdfPath: {
+                type: "string",
+                description: "Absolute path to a local PDF.",
+              },
+              parentKey: { type: "string" },
+              metadata: {
+                type: "object",
+                description:
+                  "Zotero fields including title, optional itemType and creators.",
+              },
+            }
+          : {}),
         duplicates: {
           type: "string",
           enum: ["skip", "allow"],
@@ -1393,21 +1415,19 @@ export function createWriteTools(
             "Resolve metadata and check duplicates without writing to Zotero (default: false).",
         },
       },
-      required: ["identifiers"],
+      ...(audience === "agent" ? { required: ["identifiers"] } : {}),
       additionalProperties: false,
     },
-    async handler(args) {
+    async handler(args, ctx) {
       const libraryID = resolveLibraryID(args);
       assertLibraryWritable(libraryID);
-      const identifiers = reqStringArray(args, "identifiers");
-      if (identifiers.length > 20) {
+      if (optBool(args, "saveAttachments", false)) {
         throw new McpToolError(
           "INVALID_PARAMS",
-          "At most 20 identifiers may be imported per call.",
+          "Download PDFs externally; Zotero only resolves metadata.",
         );
       }
       const collectionKey = optString(args, "collectionKey");
-      const saveAttachments = optBool(args, "saveAttachments", true);
       const duplicates = optString(args, "duplicates") || "skip";
       if (duplicates !== "skip" && duplicates !== "allow") {
         throw new McpToolError(
@@ -1423,7 +1443,7 @@ export function createWriteTools(
           libraryID,
           collectionKey,
         );
-        if (!found) {
+        if (!found || found.deleted) {
           throw new McpToolError(
             "NOT_FOUND",
             `Collection not found: ${collectionKey}`,
@@ -1432,6 +1452,50 @@ export function createWriteTools(
         targetCol = found;
       }
 
+      if (
+        args.pdfPath != null ||
+        args.parentKey != null ||
+        args.metadata != null
+      ) {
+        if (
+          audience !== "mcp" ||
+          (args.pdfPath != null && !ctx?.permissions.localPdf)
+        ) {
+          throw new McpToolError(
+            "PERMISSION_DENIED",
+            "Local PDF import requires separate permission in Glossa → MCP.",
+          );
+        }
+        if (duplicates !== "skip") {
+          throw new McpToolError(
+            "INVALID_PARAMS",
+            "Local imports always check for duplicates.",
+          );
+        }
+        const pending = localImportTail.then(() =>
+          importLocalPaper(
+            args,
+            deps,
+            libraryID,
+            targetCol,
+            dryRun,
+            buildLibraryDuplicateLookup,
+          ),
+        );
+        localImportTail = pending.then(
+          () => undefined,
+          () => undefined,
+        );
+        const result = await pending;
+        return jsonToolResult({ libraryID, dryRun, results: [result] });
+      }
+      const identifiers = reqStringArray(args, "identifiers");
+      if (identifiers.length > 20) {
+        throw new McpToolError(
+          "INVALID_PARAMS",
+          "At most 20 identifiers may be imported per call.",
+        );
+      }
       const duplicateLookup =
         duplicates === "skip"
           ? await buildLibraryDuplicateLookup(libraryID)
@@ -1469,7 +1533,7 @@ export function createWriteTools(
 
           const resolved = await deps.resolveIdentifier(rawId, {
             libraryID,
-            saveAttachments,
+            saveAttachments: false,
             save: true,
           });
           if (duplicateLookup && resolved.items.length > 0) {

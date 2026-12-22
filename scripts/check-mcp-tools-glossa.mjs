@@ -557,6 +557,29 @@ assert.equal((await listTools()).length, 10);
 
 // 4. body_blocks (figure alias, adjacent caption pairing, multimodal MCP image + caps)
 {
+  const headings = await callTool("body_blocks", {
+    itemKey: "ITEM0001",
+    types: ["heading"],
+    blockIndices: [],
+    includeImages: false,
+  });
+  assert.deepEqual(
+    headings.payload.data.blocks.map((b) => b.index),
+    [0],
+  );
+  const unfiltered = await callTool("body_blocks", {
+    itemKey: "ITEM0001",
+    types: ["  "],
+    blockIndices: [],
+  });
+  assert.equal(unfiltered.payload.meta.total, SAMPLE_LAYOUT.blocks.length);
+  for (const blockIndices of ["0", [-1], [0.5], ["1"]]) {
+    const invalid = await callTool("body_blocks", {
+      itemKey: "ITEM0001",
+      blockIndices,
+    });
+    assert.equal(invalid.payload.error.code, "INVALID_PARAMS");
+  }
   const res = await callTool("body_blocks", {
     itemKey: "ITEM0001",
     types: ["figure", "equation"],

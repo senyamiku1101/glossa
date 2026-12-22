@@ -56,7 +56,11 @@ declare namespace _ZoteroTypes {
       "markdown.mineru.selfHosted": boolean;
       "mcp.enabled": boolean;
       "mcp.port": number;
+      "mcp.mode": string;
       "mcp.write.enabled": boolean;
+      "mcp.write.notes": boolean;
+      "mcp.write.imports": boolean;
+      "mcp.write.localPdf": boolean;
       "mcp.write.notesAndTags": boolean;
       "mcp.write.collections": boolean;
       "mcp.write.itemsAndTrash": boolean;

@@ -496,7 +496,7 @@ export function createGlossaTools(
       },
       additionalProperties: false,
     },
-    async handler(args) {
+    async handler(args, ctx) {
       const libraryID = resolveLibraryID(args);
       const { item, pdf } = await resolveTargetPdf(
         libraryID,
@@ -525,6 +525,32 @@ export function createGlossaTools(
       const includeOutline = optBool(args, "includeOutline", true);
       const includeMarkdown = optBool(args, "includeMarkdown", true);
       const maxChars = optInt(args, "maxChars", 60_000, 200, 300_000);
+      const fromEnd = tail && pageStart === undefined && pageEnd === undefined;
+      const offset = ctx?.mode === "research" ? optInt(args, "offset", 0) : 0;
+      if (offset && (fromEnd || !includeMarkdown)) {
+        throw new McpToolError(
+          "INVALID_PARAMS",
+          "offset requires a forward text read.",
+        );
+      }
+      const bound = (text: string) => {
+        if (!includeMarkdown) return {};
+        const bounded = truncateText(text.slice(offset), maxChars);
+        // With a small budget the first part of the last five pages may not
+        // contain the actual end of the paper. Keep the trailing characters.
+        if (ctx?.mode === "research" && fromEnd && bounded.truncated) {
+          bounded.text = text.slice(-maxChars);
+        }
+        return {
+          markdown: bounded.text,
+          truncated: bounded.truncated,
+          originalLength: text.length,
+          returnedLength: bounded.returnedLength,
+          ...(ctx?.mode === "research" && !fromEnd && bounded.truncated
+            ? { nextOffset: offset + bounded.returnedLength }
+            : {}),
+        };
+      };
 
       const body = await deps.readBodyForContext(pdf);
       if (!body || body.fresh === false || !body.markdown.trim()) {
@@ -541,18 +567,15 @@ export function createGlossaTools(
           throw new McpToolError(
             "NOT_FOUND",
             `No prepared Glossa Markdown body found for PDF "${pdf.key}".`,
-            "Convert the PDF in Zotero (or via body_convert when write.glossa is enabled), or use item_content for raw PDF fallback.",
+            "Convert the PDF in Zotero or check that its text is indexed.",
           );
         }
         const rawSliced = sliceRawPdfText(rawText, {
           pageStart,
           pageEnd,
-          tail: tail && pageStart === undefined && pageEnd === undefined,
+          tail: fromEnd,
           maxChars,
         });
-        const bounded = includeMarkdown
-          ? truncateText(rawSliced.text, maxChars)
-          : undefined;
         return jsonToolResult({
           itemKey: item.key,
           pdfKey: pdf.key,
@@ -567,14 +590,7 @@ export function createGlossaTools(
           ...(rawSliced.returnedPages
             ? { returnedPages: rawSliced.returnedPages }
             : {}),
-          ...(bounded
-            ? {
-                markdown: bounded.text,
-                truncated: bounded.truncated,
-                originalLength: bounded.originalLength,
-                returnedLength: bounded.returnedLength,
-              }
-            : {}),
+          ...bound(rawSliced.text),
         });
       }
       const outline = includeOutline
@@ -583,7 +599,7 @@ export function createGlossaTools(
 
       let effectiveStart = pageStart;
       let effectiveEnd = pageEnd;
-      if (tail && effectiveStart === undefined && effectiveEnd === undefined) {
+      if (fromEnd) {
         const totalPages =
           body.meta.pageCount || sliceMarkdownByPages(body.markdown).pageCount;
         if (totalPages > 0) {
@@ -597,10 +613,6 @@ export function createGlossaTools(
         effectiveStart,
         effectiveEnd,
       );
-      const bounded = includeMarkdown
-        ? truncateText(sliced.text, maxChars)
-        : undefined;
-
       return jsonToolResult({
         itemKey: item.key,
         pdfKey: pdf.key,
@@ -627,14 +639,7 @@ export function createGlossaTools(
         ...(sliced.returnedPages
           ? { returnedPages: sliced.returnedPages }
           : {}),
-        ...(bounded
-          ? {
-              markdown: bounded.text,
-              truncated: bounded.truncated,
-              originalLength: bounded.originalLength,
-              returnedLength: bounded.returnedLength,
-            }
-          : {}),
+        ...bound(sliced.text),
       });
     },
   };
@@ -873,17 +878,18 @@ export function createGlossaTools(
       },
       additionalProperties: false,
     },
-    async handler(args) {
+    async handler(args, ctx) {
       const libraryID = resolveLibraryID(args);
       const { item, pdf } = await resolveTargetPdf(
         libraryID,
         optString(args, "itemKey"),
         optString(args, "attachmentKey"),
       );
-      const rawTypes = optStringArray(args, "types");
-      const typeSet = rawTypes
-        ? new Set(rawTypes.map(normalizeBlockFilterType))
-        : undefined;
+      // Some clients populate unused filters with []. Only non-empty sets
+      // narrow the result or request the longer exact-index preview.
+      const typeSet = new Set(
+        optStringArray(args, "types")?.map(normalizeBlockFilterType),
+      );
       const pageStart =
         args["pageStart"] !== undefined
           ? optInt(args, "pageStart", 1, 1, 10_000)
@@ -894,7 +900,7 @@ export function createGlossaTools(
           : undefined;
       const query = optString(args, "query")?.toLowerCase();
       const rawIndices = args["blockIndices"];
-      let indexSet: Set<number> | undefined;
+      const indexSet = new Set<number>();
       if (rawIndices !== undefined && rawIndices !== null) {
         if (!Array.isArray(rawIndices)) {
           throw new McpToolError(
@@ -902,7 +908,6 @@ export function createGlossaTools(
             '"blockIndices" must be an array of non-negative integers.',
           );
         }
-        indexSet = new Set<number>();
         for (const v of rawIndices) {
           if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
             throw new McpToolError(
@@ -952,8 +957,8 @@ export function createGlossaTools(
       for (let i = 0; i < layout.blocks.length; i++) {
         const block = layout.blocks[i];
         const pageNum = block.pageIndex + 1;
-        if (indexSet && !indexSet.has(i)) continue;
-        if (typeSet && !typeSet.has(block.type)) continue;
+        if (indexSet.size && !indexSet.has(i)) continue;
+        if (typeSet.size && !typeSet.has(block.type)) continue;
         if (pageStart !== undefined && pageNum < pageStart) continue;
         if (pageEnd !== undefined && pageNum > pageEnd) continue;
         const caption = resolveAdjacentCaption(layout.blocks, i);
@@ -972,6 +977,8 @@ export function createGlossaTools(
       const imageBlocks: McpContentBlock[] = [];
       let skippedImages = 0;
 
+      const compact = ctx?.mode === "research";
+      const textLimit = compact && indexSet.size === 0 ? 1000 : 4000;
       const serialized = [];
       for (const entry of pageSlice) {
         const { index, block, caption, assetPath } = entry;
@@ -1010,19 +1017,21 @@ export function createGlossaTools(
         }
 
         const displayKind = block.type === "image" ? "figure" : block.type;
+        const text = block.text && truncateText(block.text, textLimit);
         serialized.push({
           index,
           kind: displayKind,
-          rawType: block.type,
+          ...(!compact ? { rawType: block.type } : {}),
           page: block.pageIndex + 1,
           ...(block.pageLabel ? { pageLabel: block.pageLabel } : {}),
           ...(caption ? { caption } : {}),
-          ...(block.text ? { text: truncateText(block.text, 4000).text } : {}),
-          ...(assetPath ? { assetPath } : {}),
+          ...(text ? { text: text.text } : {}),
+          ...(compact && text && text.truncated ? { textTruncated: true } : {}),
+          ...(!compact && assetPath ? { assetPath } : {}),
           hasImage: Boolean(assetPath),
           ...(imageBlockIndex !== undefined ? { imageBlockIndex } : {}),
           ...(imageSkippedReason ? { imageSkippedReason } : {}),
-          ...(block.pageRects?.length
+          ...(!compact && block.pageRects?.length
             ? {
                 pageRects: block.pageRects,
                 pageRectsSpace: block.pageRectsSpace || "page-fraction",

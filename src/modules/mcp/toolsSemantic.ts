@@ -201,7 +201,7 @@ export function createSemanticTools(
         throw new McpToolError(
           "NOT_FOUND",
           `Item "${itemKey}" is not present in the local semantic index yet.`,
-          "Build or update the semantic index in Glossa → Settings → MCP or via semantic_index.",
+          "Build or update the semantic index in Zotero → Settings → Glossa → Research Agent.",
         );
       }
 

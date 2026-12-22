@@ -128,6 +128,16 @@ class MockItem {
   isAttachment() {
     return this.itemType === "attachment";
   }
+  isPDFAttachment() {
+    return (
+      this.isAttachment() && this.attachmentContentType === "application/pdf"
+    );
+  }
+  getAttachments() {
+    return [...itemsById.values()]
+      .filter((i) => i.parentKey === this.key && i.isAttachment())
+      .map((i) => i.id);
+  }
   isAnnotation() {
     return this.itemType === "annotation";
   }
@@ -161,6 +171,9 @@ class MockItem {
   }
   getCollections() {
     return [...this._collections];
+  }
+  setCollections(ids) {
+    this._collections = new Set(ids);
   }
   async saveTx() {
     registerItem(this);
@@ -303,12 +316,34 @@ const helpers = await loadCjs(
 
 let lastImportCall = null;
 const trashedLog = [];
+let headerReads = 0;
+const localImport = await loadCjs(
+  "src/modules/mcp/localImport.ts",
+  {
+    "../../utils/mcpProtocol": mcpProtocol,
+    "./helpers": helpers,
+    "../../utils/paths": {
+      io: () => ({
+        stat: async () => ({ type: "regular" }),
+        read: async (path, { maxBytes }) => {
+          headerReads++;
+          assert.equal(maxBytes, 8);
+          return new TextEncoder().encode(
+            path.endsWith("error.pdf") ? "<html>" : "%PDF-1.7",
+          );
+        },
+      }),
+    },
+  },
+  { Zotero: mockZotero },
+);
 
 const toolsWriteMod = await loadCjs(
   "src/modules/mcp/toolsWrite.ts",
   {
     "../../utils/mcpProtocol": mcpProtocol,
     "../../utils/noteHtml": noteHtmlMod,
+    "./localImport": localImport,
     "../../utils/paths": { io: () => ({ exists: async () => false }) },
     "./helpers": helpers,
   },
@@ -316,11 +351,14 @@ const toolsWriteMod = await loadCjs(
 );
 
 const writeTools = toolsWriteMod.createWriteTools({
-  fileExists: async (p) => p.endsWith(".pdf"),
+  fileExists: async (p) => p.endsWith(".pdf") && !p.endsWith("missing.pdf"),
   importFileAttachment: async (opts) => {
     lastImportCall = opts;
+    if (opts.filePath.endsWith("fail.pdf")) throw new Error("copy failed");
     const att = new MockItem("attachment");
     att.libraryID = opts.libraryID;
+    att.parentKey = itemsById.get(opts.parentItemID)?.key;
+    att.attachmentContentType = opts.contentType;
     att.setField("title", opts.title || "Imported.pdf");
     registerItem(att);
     return att;
@@ -332,6 +370,9 @@ const writeTools = toolsWriteMod.createWriteTools({
     }
   },
   resolveIdentifier: async (raw, opts) => {
+    assert.equal(opts.saveAttachments, false);
+    if (raw === "10.1000/local")
+      throw new Error("Supplied metadata must not invoke a translator");
     if (raw === "bad-id") throw new Error("Unrecognized identifier");
     if (!opts.save) {
       return {
@@ -399,11 +440,13 @@ perms = {
   writeEnabled: true,
   notesAndTags: true,
 };
-assert.deepEqual(await listTools(), [
-  "note_write",
-  "tags_update",
-  "item_update",
-]);
+assert.deepEqual(await listTools(), ["tags_update", "item_update"]);
+perms = {
+  ...mcpProtocol.DEFAULT_MCP_PERMISSIONS,
+  writeEnabled: true,
+  notes: true,
+};
+assert.deepEqual(await listTools(), ["note_write"]);
 
 perms = {
   ...mcpProtocol.DEFAULT_MCP_PERMISSIONS,
@@ -422,16 +465,28 @@ perms = {
   writeEnabled: true,
   itemsAndTrash: true,
 };
-assert.deepEqual(await listTools(), [
-  "item_create",
-  "item_import_identifier",
-  "item_trash",
-]);
-
-// Enable all 3 Zotero write groups for functional tests
+assert.deepEqual(await listTools(), ["item_create", "item_trash"]);
+assert.equal(
+  (await callTool("item_import_identifier")).payload.error.code,
+  "PERMISSION_DENIED",
+);
 perms = {
   ...mcpProtocol.DEFAULT_MCP_PERMISSIONS,
   writeEnabled: true,
+  imports: true,
+};
+assert.deepEqual(await listTools(), ["item_import_identifier"]);
+assert.equal(
+  (await callTool("item_trash")).payload.error.code,
+  "PERMISSION_DENIED",
+);
+
+// Enable all Zotero write groups for functional tests
+perms = {
+  ...mcpProtocol.DEFAULT_MCP_PERMISSIONS,
+  writeEnabled: true,
+  notes: true,
+  imports: true,
   notesAndTags: true,
   collections: true,
   itemsAndTrash: true,
@@ -645,6 +700,131 @@ assert.equal((await listTools()).length, 10);
     "duplicate",
     "Equivalent identifier later in the same batch must be deduplicated immediately",
   );
+}
+
+// External agent supplies the PDF. Never grant move/trash access for this.
+{
+  const previous = perms;
+  perms = {
+    ...mcpProtocol.DEFAULT_MCP_PERMISSIONS,
+    writeEnabled: true,
+    imports: true,
+  };
+  const local = (args) => callTool("item_import_identifier", args);
+  const metadata = {
+    title: "External paper",
+    doi: "10.1000/local",
+    year: 2026,
+    venue: "Test Journal",
+    creators: [{ firstName: "Jane", lastName: "Doe" }],
+  };
+  const pdfPath = "D:\\Papers\\本地文献.pdf";
+  const input = { metadata, pdfPath, collectionKey: colRoot.key };
+  const count = itemsById.size;
+  assert.equal((await local(input)).payload.error.code, "PERMISSION_DENIED");
+  assert.equal(headerReads, 0);
+  perms.localPdf = true;
+  for (const path of [
+    "https://example.org/x.pdf",
+    "relative.pdf",
+    "\\\\remote\\folder\\file.pdf",
+    "/tmp/file.txt",
+    "/tmp/error.pdf",
+  ]) {
+    assert.equal(
+      (await local({ ...input, pdfPath: path })).payload.error.code,
+      "INVALID_PARAMS",
+    );
+  }
+  assert.equal(
+    (await local({ ...input, pdfPath: "/tmp/missing.pdf" })).payload.error.code,
+    "NOT_FOUND",
+  );
+  assert.equal(
+    (await local({ ...input, dryRun: true })).payload.data.results[0].status,
+    "preview",
+  );
+  assert.equal(
+    (await local({ identifiers: ["10.1000/foo", "10.1000/bar"], pdfPath }))
+      .payload.error.code,
+    "INVALID_PARAMS",
+  );
+  assert.equal(
+    (await local({ identifiers: ["10.1000/foo"], saveAttachments: true }))
+      .payload.error.code,
+    "INVALID_PARAMS",
+  );
+  assert.equal(itemsById.size, count);
+  const [first, repeated] = await Promise.all([local(input), local(input)]);
+  const added = first.payload.data.results[0];
+  assert.equal(added.status, "imported");
+  assert.equal(repeated.payload.data.results[0].status, "duplicate");
+  const parent = itemsByKey.get(`1/${added.itemKey}`);
+  assert.equal(parent.getField("DOI"), metadata.doi);
+  assert.equal(parent.getField("date"), "2026");
+  assert.equal(parent.getField("publicationTitle"), metadata.venue);
+  assert.equal(parent.getCreators()[0].lastName, "Doe");
+  assert.deepEqual(parent.getCollections(), [colRoot.id]);
+  assert.equal(lastImportCall.parentItemID, parent.id);
+  assert.equal(lastImportCall.filePath, pdfPath);
+  assert.equal(lastImportCall.linkMode, "imported_file");
+  assert.equal(lastImportCall.contentType, "application/pdf");
+  assert.equal(
+    (await local(input)).payload.data.results[0].pdfKey,
+    added.pdfKey,
+  );
+  assert.equal(itemsById.size, count + 2);
+  const filled = (await local({ parentKey: paper1.key, pdfPath })).payload.data
+    .results[0];
+  assert.equal(filled.status, "attached");
+  assert.equal(filled.itemKey, paper1.key);
+  const failed = (
+    await local({
+      metadata: { title: "Partial", DOI: "10.1000/partial" },
+      pdfPath: "/tmp/fail.pdf",
+    })
+  ).payload.data.results[0];
+  assert.equal(failed.status, "partial");
+  const retry = (await local({ identifiers: ["10.1000/partial"], pdfPath }))
+    .payload.data.results[0];
+  assert.equal(retry.itemKey, failed.itemKey);
+  assert.equal(retry.status, "attached");
+  assert.equal(
+    (await local({ identifiers: ["10.1000/from-doi"], pdfPath })).payload.data
+      .results[0].status,
+    "imported",
+  );
+  // Check the production translator adapter too, not just the injected stub.
+  const translateCalls = [];
+  mockZotero.Utilities = { extractIdentifiers: (doi) => [{ DOI: doi }] };
+  mockZotero.Translate = {
+    Search: class {
+      setIdentifier() {}
+      getTranslators() {
+        return [{}];
+      }
+      setTranslator() {}
+      setHandler() {}
+      async translate({ libraryID, saveAttachments }) {
+        translateCalls.push([libraryID, saveAttachments]);
+        return [];
+      }
+    },
+  };
+  const resolver = toolsWriteMod
+    .createWriteTools()
+    .find((t) => t.name === "item_import_identifier");
+  for (const dryRun of [true, false]) {
+    await resolver.handler(
+      { identifiers: ["10.1000/new-metadata"], dryRun },
+      { permissions: perms },
+    );
+  }
+  assert.deepEqual(translateCalls, [
+    [false, false],
+    [1, false],
+  ]);
+  perms = previous;
 }
 
 // 10. item_trash (safe trash-only, permanent rejected)

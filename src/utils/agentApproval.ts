@@ -430,7 +430,6 @@ export function buildWriteApprovalPreview(
     const identifiers = stringList(args.identifiers);
     const colKey =
       typeof args.collectionKey === "string" ? args.collectionKey.trim() : "";
-    const saveAttachments = args.saveAttachments !== false;
     const dupMap = labels?.duplicateIdentifiers || {};
     const dupCount = identifiers.filter((id) => Boolean(dupMap[id])).length;
     const details: ApprovalDetailRow[] = [
@@ -457,7 +456,7 @@ export function buildWriteApprovalPreview(
     }
     details.push({
       label: "Attachments",
-      value: saveAttachments ? "Auto-download if available" : "Metadata only",
+      value: "Metadata only (no PDF download)",
     });
     return {
       actionKind: "item-import",

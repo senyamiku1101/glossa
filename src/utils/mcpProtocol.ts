@@ -14,22 +14,29 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
 
 export const DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 
+export type McpToolMode = "research" | "full";
+
 export type McpWriteGroup =
-  "notesAndTags" | "collections" | "itemsAndTrash" | "glossa";
+  | "notes"
+  | "imports"
+  | "notesAndTags"
+  | "collections"
+  | "itemsAndTrash"
+  | "glossa";
 
 export type McpFeatureFlag = "semantic";
 
-export type McpPermissions = {
+export type McpPermissions = Record<McpWriteGroup, boolean> & {
   writeEnabled: boolean;
-  notesAndTags: boolean;
-  collections: boolean;
-  itemsAndTrash: boolean;
-  glossa: boolean;
+  localPdf: boolean;
   semanticEnabled: boolean;
 };
 
 export const DEFAULT_MCP_PERMISSIONS: McpPermissions = {
   writeEnabled: false,
+  localPdf: false,
+  notes: false,
+  imports: false,
   notesAndTags: false,
   collections: false,
   itemsAndTrash: false,
@@ -76,6 +83,7 @@ export type McpToolAnnotations = {
 
 export type McpCallContext = {
   sessionId?: string;
+  mode?: McpToolMode;
   permissions: McpPermissions;
 };
 
@@ -102,6 +110,7 @@ export type McpRouterOptions = {
   serverName?: string;
   serverVersion: string;
   getPermissions: () => McpPermissions;
+  getMode?: () => McpToolMode;
   sessionTtlMs?: number;
   maxSessions?: number;
   now?: () => number;
@@ -109,9 +118,11 @@ export type McpRouterOptions = {
 };
 
 const WRITE_GROUP_LABELS: Record<McpWriteGroup, string> = {
-  notesAndTags: "Notes, tags & metadata",
+  notes: "Notes",
+  imports: "Import literature",
+  notesAndTags: "Tags & metadata",
   collections: "Collections",
-  itemsAndTrash: "Items, imports & trash",
+  itemsAndTrash: "Items, file imports & trash",
   glossa: "Glossa OCR, glossary & board",
 };
 
@@ -237,7 +248,13 @@ export function createMcpRouter(options: McpRouterOptions) {
   const now = options.now ?? (() => Date.now());
   const makeSessionId = options.makeSessionId ?? defaultMakeSessionId;
 
-  const tools = new Map<string, McpToolDef>();
+  // Select one registry per request, including direct calls from stale clients.
+  // Never fall back to a full-mode handler for an unlisted research tool.
+  const registries = {
+    full: new Map<string, McpToolDef>(),
+    research: new Map<string, McpToolDef>(),
+  };
+  const getMode = options.getMode ?? (() => "full" as const);
   const sessions = new Map<string, SessionRecord>();
 
   function pruneSessions(): void {
@@ -252,7 +269,8 @@ export function createMcpRouter(options: McpRouterOptions) {
     }
   }
 
-  function registerTool(tool: McpToolDef): void {
+  function registerTool(tool: McpToolDef, mode: McpToolMode = "full"): void {
+    const tools = registries[mode];
     if (!/^[a-z][a-z0-9_]*$/.test(tool.name)) {
       throw new Error(`Invalid MCP tool name: ${tool.name}`);
     }
@@ -262,8 +280,11 @@ export function createMcpRouter(options: McpRouterOptions) {
     tools.set(tool.name, tool);
   }
 
-  function registerTools(list: readonly McpToolDef[]): void {
-    for (const tool of list) registerTool(tool);
+  function registerTools(
+    list: readonly McpToolDef[],
+    mode: McpToolMode = "full",
+  ): void {
+    for (const tool of list) registerTool(tool, mode);
   }
 
   function touchSession(sessionId?: string): SessionRecord | undefined {
@@ -342,6 +363,8 @@ export function createMcpRouter(options: McpRouterOptions) {
     }
 
     const permissions = options.getPermissions();
+    const mode = getMode();
+    const tools = registries[mode];
 
     switch (req.method) {
       case "initialize": {
@@ -420,6 +443,7 @@ export function createMcpRouter(options: McpRouterOptions) {
         try {
           const result = await tool.handler(rawArgs || {}, {
             sessionId,
+            mode,
             permissions,
           });
           return { response: rpcResult(id, result) };
@@ -513,7 +537,8 @@ export function createMcpRouter(options: McpRouterOptions) {
   function getStatus() {
     pruneSessions();
     const permissions = options.getPermissions();
-    const all = [...tools.values()];
+    const mode = getMode();
+    const all = [...registries[mode].values()];
     const visible = all.filter((tool) => isToolAllowed(tool, permissions));
     const readOnly = visible.filter((tool) => !tool.writeGroup).length;
     const writable = visible.filter((tool) => Boolean(tool.writeGroup)).length;
@@ -523,6 +548,7 @@ export function createMcpRouter(options: McpRouterOptions) {
       protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
       endpoint: "/mcp",
       transport: "streamable-http",
+      mode,
       activeSessions: sessions.size,
       tools: {
         registered: all.length,

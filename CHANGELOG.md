@@ -4,6 +4,39 @@ All notable changes to Glossa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] - 2026-12-22
+
+**升级提示**：外部 MCP 默认改为研究模式（9–12 个工具）。如需原工具名和管理功能，请在「设置 → Glossa → MCP 服务」切换到完整模式，并检查已启用的权限。笔记、文献导入及本地 PDF 读取需分别授权，设置后请刷新客户端工具列表或重连。PDF 由外部 Agent 下载；启用自动转换后，新附件会提交给所配置的解析服务。
+
+### Added
+
+- **Research mode for external MCP clients**: nine read tools plus optional
+  semantic search, literature import and child-note creation. With all 12 tools
+  enabled, the serialized tool list is about 80% smaller than the 36-tool Full
+  catalog. The built-in Research Agent keeps its own tools and approval policy.
+- **Local PDF import**: `item_import` accepts metadata and an absolute `pdfPath`,
+  or attaches a missing PDF to an existing `parentKey`. Preview with `dryRun`.
+  New PDFs follow the existing automatic conversion settings, which may send the
+  file to the configured parser. Check conversion status with `item_get`.
+
+### Changed
+
+- **Upgrade guide**: Research is now the default when MCP is enabled. For the
+  original tool names and management operations, select **Full** under
+  **Settings → Glossa → MCP server** and review existing permissions. Authorize
+  notes, imports and local PDF access separately. Refresh the client's tool list
+  or reconnect. Identifier imports fetch metadata only, not PDF attachments.
+- Research mode supports batch checks with `library_match`, full-text queries
+  with `items_search`, and similar papers via `semantic_search(itemKey)`.
+  `body_get` returns up to 10,000 characters by default; resume by passing
+  `nextOffset` as `offset` with the same page range.
+
+### Fixed
+
+- Explicit BibTeX, BibLaTeX and CSL data exports ignore client-supplied citation
+  formatting options. Empty `body_blocks` filters no longer hide results or
+  increase the preview size.
+
 ## [0.4.1] - 2026-12-12
 
 ### Added

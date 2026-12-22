@@ -54,7 +54,11 @@ pref("markdown.mineru.selfHosted", false);
 // Local MCP Streamable HTTP server (loopback only, writes off by default).
 pref("mcp.enabled", false);
 pref("mcp.port", 23121);
+pref("mcp.mode", "research");
 pref("mcp.write.enabled", false);
+pref("mcp.write.notes", false);
+pref("mcp.write.imports", false);
+pref("mcp.write.localPdf", false);
 pref("mcp.write.notesAndTags", false);
 pref("mcp.write.collections", false);
 pref("mcp.write.itemsAndTrash", false);

@@ -10,12 +10,14 @@ import { createMcpRouter } from "../../utils/mcpProtocol";
 import { McpHttpServer } from "./httpServer";
 import {
   observeMcpSettings,
+  readMcpMode,
   readMcpPermissions,
   readMcpSettings,
 } from "./settings";
 import { semanticStore } from "./semanticStore";
 import { createGlossaTools } from "./toolsGlossa";
 import { createReadTools } from "./toolsRead";
+import { createResearchTools } from "./toolsResearch";
 import { createSemanticTools } from "./toolsSemantic";
 import { createWriteTools } from "./toolsWrite";
 
@@ -34,13 +36,18 @@ type StateListener = (state: McpServerState) => void;
 const router = createMcpRouter({
   serverName: "Glossa",
   serverVersion: pkg.version,
-  getPermissions: () => readMcpPermissions(),
+  getPermissions: readMcpPermissions,
+  getMode: readMcpMode,
 });
 
-router.registerTools(createReadTools());
-router.registerTools(createWriteTools());
-router.registerTools(createGlossaTools());
-router.registerTools(createSemanticTools());
+const fullTools = [
+  ...createReadTools(),
+  ...createWriteTools(),
+  ...createGlossaTools(),
+  ...createSemanticTools(),
+];
+router.registerTools(fullTools);
+router.registerTools(createResearchTools(fullTools), "research");
 
 let httpServer: McpHttpServer | undefined;
 let unobservePrefs: (() => void) | undefined;

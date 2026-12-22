@@ -461,11 +461,20 @@ class PreferencesPane {
 
     const groups = this.el("mcp-write-groups");
     const writeOn = settings.permissions.writeEnabled;
+    for (const row of groups.querySelectorAll<HTMLElement>(
+      "[data-full-only]",
+    )) {
+      row.hidden = settings.mode !== "full";
+    }
     groups.classList.toggle("glossa-mcp-disabled", !writeOn);
     for (const input of groups.querySelectorAll<HTMLInputElement>(
       'input[type="checkbox"]',
     )) {
-      input.disabled = !writeOn;
+      input.disabled =
+        !writeOn ||
+        Boolean(input.closest("[hidden][data-full-only]")) ||
+        (input.dataset.pref === "mcp.write.localPdf" &&
+          !settings.permissions.imports);
     }
 
     this.refreshMcpConfig();

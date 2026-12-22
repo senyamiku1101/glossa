@@ -957,6 +957,25 @@
         </html:label>
         <html:div class="glossa-row">
           <html:label
+            data-l10n-id="pref-mcp-mode"
+            for="__addonRef__-mcp-mode"
+          ></html:label>
+          <html:div class="glossa-field">
+            <html:select id="__addonRef__-mcp-mode" data-pref="mcp.mode">
+              <html:option
+                value="research"
+                data-l10n-id="pref-mcp-mode-research"
+              ></html:option>
+              <html:option
+                value="full"
+                data-l10n-id="pref-mcp-mode-full"
+              ></html:option>
+            </html:select>
+          </html:div>
+        </html:div>
+        <html:p class="glossa-hint" data-l10n-id="pref-mcp-mode-hint"></html:p>
+        <html:div class="glossa-row">
+          <html:label
             data-l10n-id="pref-mcp-port"
             for="__addonRef__-mcp-port"
           ></html:label>
@@ -1019,18 +1038,46 @@
           class="glossa-mcp-subgroups"
         >
           <html:label class="glossa-check">
-            <html:input type="checkbox" data-pref="mcp.write.notesAndTags" />
-            <html:span data-l10n-id="pref-mcp-write-notes"></html:span>
+            <html:input type="checkbox" data-pref="mcp.write.imports" />
+            <html:span data-l10n-id="pref-mcp-write-imports"></html:span>
           </html:label>
           <html:label class="glossa-check">
+            <html:input type="checkbox" data-pref="mcp.write.localPdf" />
+            <html:span data-l10n-id="pref-mcp-write-local-pdf"></html:span>
+          </html:label>
+          <html:label class="glossa-check">
+            <html:input type="checkbox" data-pref="mcp.write.notes" />
+            <html:span data-l10n-id="pref-mcp-write-notes"></html:span>
+          </html:label>
+          <html:label
+            class="glossa-check"
+            data-full-only="true"
+            hidden="hidden"
+          >
+            <html:input type="checkbox" data-pref="mcp.write.notesAndTags" />
+            <html:span data-l10n-id="pref-mcp-write-metadata"></html:span>
+          </html:label>
+          <html:label
+            class="glossa-check"
+            data-full-only="true"
+            hidden="hidden"
+          >
             <html:input type="checkbox" data-pref="mcp.write.collections" />
             <html:span data-l10n-id="pref-mcp-write-collections"></html:span>
           </html:label>
-          <html:label class="glossa-check">
+          <html:label
+            class="glossa-check"
+            data-full-only="true"
+            hidden="hidden"
+          >
             <html:input type="checkbox" data-pref="mcp.write.itemsAndTrash" />
             <html:span data-l10n-id="pref-mcp-write-items"></html:span>
           </html:label>
-          <html:label class="glossa-check">
+          <html:label
+            class="glossa-check"
+            data-full-only="true"
+            hidden="hidden"
+          >
             <html:input type="checkbox" data-pref="mcp.write.glossa" />
             <html:span data-l10n-id="pref-mcp-write-glossa"></html:span>
           </html:label>

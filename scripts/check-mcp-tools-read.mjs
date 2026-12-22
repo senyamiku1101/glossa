@@ -1,6 +1,6 @@
 /* global URL, console, TextEncoder, TextDecoder */
 /**
- * Mocked Zotero verification for Phase 1 read-only MCP tools (11 tools):
+ * Mocked Zotero verification for read-only MCP tools and the research surface:
  * libraries_list, items_search, item_get, item_content, fulltext_search,
  * collections_list, collection_get, annotations_query, citation_styles_list,
  * citation_format, and bibliography_export.
@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { checkResearchMode } from "./check-mcp-research.mjs";
 
 async function loadCjs(path, imports = {}, globals = {}) {
   const source = await readFile(new URL(`../${path}`, import.meta.url), "utf8");
@@ -451,7 +452,7 @@ async function callTool(name, args = {}) {
   return { isError: Boolean(parsed.result.isError), payload };
 }
 
-// Check tool count = 11
+// Check the full read catalog
 const listed = JSON.parse(
   (
     await router.handlePost(
@@ -720,3 +721,12 @@ assert.ok(listed.every((t) => t.annotations?.readOnlyHint === true));
 console.log(
   "MCP read tools: all 12 read tools verified (libraries, search, metadata+glossaBody, Markdown-first content+page slicing, fulltext search/stats, collection tree, annotations, CSL citations, BBT/native bibliography export, batch references_match)",
 );
+
+await checkResearchMode({
+  loadCjs,
+  mockZotero,
+  readTools,
+  helpers,
+  mcpProtocol,
+  referenceMatchUtil,
+});
