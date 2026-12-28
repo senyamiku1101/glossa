@@ -10,7 +10,7 @@ import {
 } from "../utils/contextMetrics";
 import { getString } from "../utils/locale";
 import { getPref, setPref } from "../utils/prefs";
-import { asItem, getActiveReader } from "../utils/reader";
+import { asItem, getActiveReader, hasActiveLibraryView } from "../utils/reader";
 import { boardDedupeKey, type BoardMode } from "../utils/board";
 import {
   addContextItem,
@@ -2574,7 +2574,7 @@ export class ChatView {
       if (attachment) {
         // When the target PDF is already open in the active reader tab, navigate
         // directly in place for instant zero-flicker page jumping.
-        const activeReader = getActiveReader();
+        const activeReader = getActiveReader(this.win);
         if (location && activeReader && activeReader.itemID === attachment.id) {
           try {
             await activeReader.navigate(location);
@@ -2590,7 +2590,10 @@ export class ChatView {
       ztoolkit.log("[Glossa] board item open failed", error);
     }
     try {
-      Zotero.getActiveZoteroPane()?.selectItem(item.id);
+      const winPane = hasActiveLibraryView(this.win)
+        ? (this.win as any).ZoteroPane
+        : undefined;
+      (winPane || Zotero.getActiveZoteroPane())?.selectItem(item.id);
     } catch (error) {
       ztoolkit.log("[Glossa] board item select failed", error);
     }

@@ -20,7 +20,15 @@ import {
 } from "../utils/contextTray";
 import { getString } from "../utils/locale";
 import { getPref, setPref } from "../utils/prefs";
-import { asItem, getActiveReader } from "../utils/reader";
+import {
+  asItem,
+  getActiveLibraryView,
+  getActiveReader,
+  getFocusedMainWindow,
+  hasActiveLibraryView,
+  isLibraryTabSelected,
+  type ZoteroLibraryView,
+} from "../utils/reader";
 import { ensureStylesheet } from "../utils/stylesheet";
 import {
   GLOBAL_CONVERSATION_KEY,
@@ -77,6 +85,8 @@ type WindowHostState = {
   resizeObserver?: ResizeObserver;
   mutationObserver?: MutationObserver;
   observedEls: Set<Element>;
+  libraryViewCleanups: Map<object, () => void>;
+  scheduleLiveRefresh?: () => void;
   cleanups: Array<() => void>;
 };
 
@@ -121,18 +131,20 @@ function itemToScopeRef(item: Zotero.Item): ScopeItemRef {
   };
 }
 
-function currentSelectedRegularItems(
+function windowZoteroPane(
   win: _ZoteroTypes.MainWindow,
-): ScopeItemRef[] {
-  let raw: Zotero.Item[];
-  try {
-    raw =
-      win.ZoteroPane?.getSelectedItems?.() ||
-      Zotero.getActiveZoteroPane()?.getSelectedItems?.() ||
-      [];
-  } catch {
-    raw = [];
+): _ZoteroTypes.ZoteroPane | undefined {
+  if ((win as any).ZoteroPane) {
+    return hasActiveLibraryView(win) ? win.ZoteroPane : undefined;
   }
+  try {
+    return Zotero.getActiveZoteroPane?.() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function regularItemsToScopeRefs(raw: readonly Zotero.Item[]): ScopeItemRef[] {
   const refs: ScopeItemRef[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
@@ -149,6 +161,18 @@ function currentSelectedRegularItems(
   return refs;
 }
 
+function currentSelectedRegularItems(
+  win: _ZoteroTypes.MainWindow,
+): ScopeItemRef[] {
+  let raw: Zotero.Item[];
+  try {
+    raw = windowZoteroPane(win)?.getSelectedItems?.() || [];
+  } catch {
+    raw = [];
+  }
+  return regularItemsToScopeRefs(raw);
+}
+
 function collectionToRef(col: Zotero.Collection): PinnedCollectionRef {
   const childIds = (col.getChildItems?.(true) as number[]) || [];
   return {
@@ -163,9 +187,7 @@ function currentSelectedCollection(
   win: _ZoteroTypes.MainWindow,
 ): PinnedCollectionRef | undefined {
   try {
-    const col =
-      win.ZoteroPane?.getSelectedCollection?.() ||
-      Zotero.getActiveZoteroPane()?.getSelectedCollection?.();
+    const col = windowZoteroPane(win)?.getSelectedCollection?.();
     if (!col) return undefined;
     return collectionToRef(col);
   } catch {
@@ -188,7 +210,7 @@ function currentSelectedTreeScopes(win: _ZoteroTypes.MainWindow): {
   const seenLibs = new Set<number>();
 
   try {
-    const pane = win.ZoteroPane || Zotero.getActiveZoteroPane();
+    const pane = windowZoteroPane(win);
     const view = (pane as any)?.collectionsView;
     const sel = view?.selection;
     const indices: number[] = [];
@@ -292,9 +314,7 @@ function listAllLibraries(): PinnedLibraryRef[] {
 function currentLibraryRef(win: _ZoteroTypes.MainWindow): PinnedLibraryRef {
   let libraryID = Zotero.Libraries.userLibraryID;
   try {
-    const id =
-      win.ZoteroPane?.getSelectedLibraryID?.() ||
-      Zotero.getActiveZoteroPane()?.getSelectedLibraryID?.();
+    const id = windowZoteroPane(win)?.getSelectedLibraryID?.();
     if (typeof id === "number" && id > 0) libraryID = id;
   } catch {
     // Fall back to user library.
@@ -308,13 +328,18 @@ function currentLibraryRef(win: _ZoteroTypes.MainWindow): PinnedLibraryRef {
 
 function resolveLiveView(win: _ZoteroTypes.MainWindow): LiveViewDescriptor {
   const tabs = (win as any).Zotero_Tabs as
-    { selectedType?: string; selectedID?: string } | undefined;
+    | {
+        selectedType?: string;
+        selectedID?: string;
+        selectedIsLibrary?: boolean;
+      }
+    | undefined;
 
   if (tabs?.selectedType === "reader") {
     const reader =
       (tabs.selectedID
         ? Zotero.Reader.getByTabID(tabs.selectedID)
-        : undefined) || getActiveReader();
+        : undefined) || getActiveReader(win);
     if (reader?.itemID) {
       const att = asItem(Zotero.Items.get(reader.itemID));
       const item = att?.parentItem || att;
@@ -332,6 +357,10 @@ function resolveLiveView(win: _ZoteroTypes.MainWindow): LiveViewDescriptor {
         };
       }
     }
+  }
+
+  if (!isLibraryTabSelected(tabs) && !hasActiveLibraryView(win)) {
+    return { kind: "none" };
   }
 
   const items = currentSelectedRegularItems(win);
@@ -478,28 +507,50 @@ function resolveDockGeometry(win: _ZoteroTypes.MainWindow): DockGeometry {
   const deckRect = deck?.getBoundingClientRect();
   const top = deckRect && deckRect.top > 0 ? Math.round(deckRect.top) : 76;
   const tabs = (win as any).Zotero_Tabs as
-    { selectedType?: string } | undefined;
+    { selectedType?: string; selectedIsLibrary?: boolean } | undefined;
 
-  if (tabs?.selectedType === "library") {
-    const itemPaneEl =
-      ((win.ZoteroPane as any)?.itemPane as HTMLElement | undefined) ||
-      (doc.querySelector("item-pane") as HTMLElement | null) ||
-      (doc.getElementById("zotero-item-pane") as HTMLElement | null);
+  if (isLibraryTabSelected(tabs)) {
+    const activeLibView = getActiveLibraryView(win);
+    const hasMultiViewPane = Boolean(
+      (win.ZoteroPane as any) && "libraryView" in (win.ZoteroPane as any),
+    );
+    const itemPaneEl = activeLibView
+      ? (activeLibView.itemPane as HTMLElement | null | undefined) ||
+        activeLibView.getElement?.("zotero-item-pane") ||
+        ((win.ZoteroPane as any)?.itemPane as HTMLElement | undefined) ||
+        (activeLibView.querySelector?.("item-pane") as HTMLElement | null)
+      : !hasMultiViewPane
+        ? ((win.ZoteroPane as any)?.itemPane as HTMLElement | undefined) ||
+          (doc.querySelector("item-pane") as HTMLElement | null) ||
+          (doc.getElementById("zotero-item-pane") as HTMLElement | null)
+        : null;
 
     if (itemPaneEl && itemPaneEl.isConnected) {
       const prev = itemPaneEl.previousElementSibling as HTMLElement | null;
       const splitter = prev && prev.localName === "splitter" ? prev : null;
-      const leftNeighbor =
-        ((splitter
-          ? splitter.previousElementSibling
-          : prev) as HTMLElement | null) ||
-        (doc.getElementById("zotero-items-pane") as HTMLElement | null);
+      const leftNeighbor = activeLibView
+        ? ((splitter
+            ? splitter.previousElementSibling
+            : prev) as HTMLElement | null) ||
+          activeLibView.getElement?.("zotero-items-pane") ||
+          (activeLibView.querySelector?.(
+            ".zotero-items-pane",
+          ) as HTMLElement | null)
+        : ((splitter
+            ? splitter.previousElementSibling
+            : prev) as HTMLElement | null) ||
+          (doc.getElementById("zotero-items-pane") as HTMLElement | null);
       const nextSib = itemPaneEl.nextElementSibling as HTMLElement | null;
-      const sidenav =
-        (doc.getElementById(
-          "zotero-item-pane-sidenav",
-        ) as HTMLElement | null) ||
-        (nextSib && nextSib.localName !== "splitter" ? nextSib : null);
+      const sidenav = activeLibView
+        ? activeLibView.getElement?.("zotero-item-pane-sidenav") ||
+          (nextSib && nextSib.localName !== "splitter" ? nextSib : null) ||
+          (activeLibView.querySelector?.(
+            ".zotero-item-pane-sidenav",
+          ) as HTMLElement | null)
+        : (doc.getElementById(
+            "zotero-item-pane-sidenav",
+          ) as HTMLElement | null) ||
+          (nextSib && nextSib.localName !== "splitter" ? nextSib : null);
 
       const parent = itemPaneEl.parentElement as HTMLElement | null;
       let isHorizontal = false;
@@ -570,17 +621,19 @@ function mainWindowForEvent(event: Event): _ZoteroTypes.MainWindow | undefined {
   const view = (event as KeyboardEvent).view;
   return (
     Zotero.getMainWindows().find((win) => win === view || win === view?.top) ||
-    Zotero.getMainWindow()
+    getFocusedMainWindow()
   );
 }
 
 class GlobalAgentController {
   private windows = new Map<Window, WindowHostState>();
+  private menuIDs: string[] = [];
   private notifierID?: string;
   private keyboardOwner?: ZToolkit;
   private handledKeys = new WeakSet<Event>();
 
   init() {
+    this.registerMenuManagerMenus();
     this.notifierID = Zotero.Notifier.registerObserver(
       {
         notify: (_event: string, type: string) => {
@@ -612,6 +665,13 @@ class GlobalAgentController {
       Zotero.Notifier.unregisterObserver(this.notifierID);
       this.notifierID = undefined;
     }
+    for (const id of this.menuIDs.splice(0)) {
+      try {
+        Zotero.MenuManager?.unregisterMenu(id);
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
     this.keyboardOwner?.Keyboard.unregister(this.onKeyboard);
     this.keyboardOwner = undefined;
     for (const win of [...this.windows.keys()]) {
@@ -640,13 +700,21 @@ class GlobalAgentController {
       draggingDock: false,
       dispatchingResize: false,
       observedEls: new Set(),
+      libraryViewCleanups: new Map(),
       railApplied: { hosts: [], hidden: [] },
       cleanups: [],
     };
     this.windows.set(win, state);
 
+    const onWinKeydown = (ev: KeyboardEvent) =>
+      this.onKeyboard(ev, { type: "keydown" });
+    win.addEventListener("keydown", onWinKeydown);
+    state.cleanups.push(() => win.removeEventListener("keydown", onWinKeydown));
+
     this.mountGlobalToggleButton(state);
-    this.registerContextMenus(state);
+    if (!this.menuIDs.length) {
+      this.registerContextMenus(state);
+    }
     this.watchLiveSelections(state);
     this.watchWindowLayout(state);
 
@@ -663,6 +731,76 @@ class GlobalAgentController {
           this.openDock(state, false);
         }
       });
+    }
+  }
+
+  onLibraryViewLoad(
+    win: _ZoteroTypes.MainWindow,
+    libraryView: ZoteroLibraryView,
+  ) {
+    const state = this.windows.get(win);
+    if (!state || !libraryView) return;
+
+    state.libraryViewCleanups.get(libraryView)?.();
+    const itemTree =
+      libraryView.getElement?.("zotero-items-tree") ||
+      (libraryView.querySelector?.(".zotero-items-tree") as HTMLElement | null);
+    const colTree =
+      libraryView.getElement?.("zotero-collections-tree") ||
+      (libraryView.querySelector?.(
+        ".zotero-collections-tree",
+      ) as HTMLElement | null);
+    const cleanup = this.bindSelectionTrees(state, [itemTree, colTree]);
+    state.libraryViewCleanups.set(libraryView, cleanup);
+
+    if (!state.toggleBtn?.isConnected) {
+      this.mountGlobalToggleButton(state);
+    }
+    this.refreshLiveView(state);
+    if (state.mode === "dock") {
+      this.syncDockGeometry(state, false);
+      state.win.requestAnimationFrame(() => {
+        if (state.mode === "dock") this.syncDockGeometry(state, false);
+      });
+    }
+  }
+
+  onLibraryViewUnload(win: Window, libraryView: ZoteroLibraryView) {
+    const state = this.windows.get(win);
+    if (!state || !libraryView) return;
+
+    const cleanup = state.libraryViewCleanups.get(libraryView);
+    if (cleanup) {
+      state.libraryViewCleanups.delete(libraryView);
+      try {
+        cleanup();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+
+    for (const el of [...state.observedEls]) {
+      if (el === libraryView || libraryView.contains?.(el)) {
+        try {
+          state.resizeObserver?.unobserve(el);
+        } catch {
+          // Ignore unobserve failures.
+        }
+        state.observedEls.delete(el);
+      }
+    }
+    if (
+      state.dockGapTarget &&
+      (state.dockGapTarget === libraryView ||
+        libraryView.contains?.(state.dockGapTarget))
+    ) {
+      this.clearGapTarget(state.dockGapTarget);
+      state.dockGapTarget = undefined;
+    }
+
+    this.refreshLiveView(state);
+    if (state.mode === "dock") {
+      this.scheduleGeometrySync(state);
     }
   }
 
@@ -684,6 +822,15 @@ class GlobalAgentController {
     state.mutationObserver?.disconnect();
     state.mutationObserver = undefined;
     state.observedEls.clear();
+
+    for (const fn of state.libraryViewCleanups.values()) {
+      try {
+        fn();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    state.libraryViewCleanups.clear();
 
     for (const fn of state.cleanups) {
       try {
@@ -708,7 +855,7 @@ class GlobalAgentController {
   }
 
   /** Toggle global Glossa split pane (called by titlebar button & Ctrl+/). */
-  toggle(win: _ZoteroTypes.MainWindow | undefined = Zotero.getMainWindow()) {
+  toggle(win: _ZoteroTypes.MainWindow | undefined = getFocusedMainWindow()) {
     const state = win ? this.windows.get(win) : undefined;
     if (!state) return;
     if (state.mode === "closed") {
@@ -719,7 +866,7 @@ class GlobalAgentController {
   }
 
   /** Ensure Glossa split pane is open & visible. */
-  reveal(win: _ZoteroTypes.MainWindow | undefined = Zotero.getMainWindow()) {
+  reveal(win: _ZoteroTypes.MainWindow | undefined = getFocusedMainWindow()) {
     const state = win ? this.windows.get(win) : undefined;
     if (!state) return;
     if (state.mode === "closed") {
@@ -741,7 +888,7 @@ class GlobalAgentController {
     const readerWin = (reader as any)?._iframeWindow?.top as Window | undefined;
     const mainWin =
       Zotero.getMainWindows().find((w) => w === readerWin) ||
-      Zotero.getMainWindow();
+      getFocusedMainWindow();
     const state = mainWin ? this.windows.get(mainWin) : undefined;
     if (!state) return false;
 
@@ -1369,6 +1516,30 @@ class GlobalAgentController {
 
   // ---- live Zotero view observation
 
+  private bindSelectionTrees(
+    state: WindowHostState,
+    trees: Array<HTMLElement | null | undefined>,
+  ): () => void {
+    const scheduleRefresh = state.scheduleLiveRefresh;
+    if (!scheduleRefresh) return () => {};
+    const events = ["select", "mouseup", "keyup"] as const;
+    const bound: HTMLElement[] = [];
+    for (const el of trees) {
+      if (!el) continue;
+      bound.push(el);
+      for (const ev of events) {
+        el.addEventListener(ev, scheduleRefresh);
+      }
+    }
+    return () => {
+      for (const el of bound) {
+        for (const ev of events) {
+          el.removeEventListener(ev, scheduleRefresh);
+        }
+      }
+    };
+  }
+
   private watchLiveSelections(state: WindowHostState) {
     const doc = state.win.document;
     let timer: number | undefined;
@@ -1379,17 +1550,17 @@ class GlobalAgentController {
         this.refreshLiveView(state);
       }, 90);
     };
+    state.scheduleLiveRefresh = scheduleRefresh;
 
     const itemTree = doc.getElementById("zotero-items-tree");
     const colTree = doc.getElementById("zotero-collections-tree");
-    const events = ["select", "mouseup", "keyup"] as const;
-    for (const el of [itemTree, colTree]) {
-      if (!el) continue;
-      for (const ev of events) {
-        el.addEventListener(ev, scheduleRefresh);
-        state.cleanups.push(() => el.removeEventListener(ev, scheduleRefresh));
-      }
-    }
+    // On Zotero 7–10 the trees live directly in the main window document.
+    // On Zotero 11 each `<library-view>` binds its own trees in `onLibraryViewLoad`.
+    const legacyTrees = [itemTree, colTree].filter((el): el is HTMLElement =>
+      Boolean(el && !el.closest?.("library-view")),
+    );
+    const unbindLegacy = this.bindSelectionTrees(state, legacyTrees);
+    state.cleanups.push(unbindLegacy);
     state.cleanups.push(() => {
       if (timer !== undefined) state.win.clearTimeout(timer);
     });
@@ -1429,6 +1600,190 @@ class GlobalAgentController {
   }
 
   // ---- Library right-click context menus
+
+  private stateForMenuEvent(
+    event: Event,
+    context?: _ZoteroTypes.MenuManager.LibraryMenuContext,
+  ): WindowHostState | undefined {
+    const candidates = [
+      (event as any)?.view,
+      (context?.menuElem as any)?.ownerDocument?.defaultView,
+      (event?.target as any)?.ownerDocument?.defaultView,
+      getFocusedMainWindow(),
+    ];
+    for (const candidate of candidates) {
+      if (candidate && this.windows.has(candidate as Window)) {
+        return this.windows.get(candidate as Window);
+      }
+    }
+    return this.windows.values().next().value;
+  }
+
+  private resolveMenuRegularItems(
+    state: WindowHostState | undefined,
+    contextItems?: Zotero.Item[],
+  ): ScopeItemRef[] {
+    if (contextItems?.length) {
+      return regularItemsToScopeRefs(contextItems);
+    }
+    return state ? currentSelectedRegularItems(state.win) : [];
+  }
+
+  private resolveMenuCollections(
+    state: WindowHostState | undefined,
+    row?: _ZoteroTypes.MenuManager.LibraryMenuContext["collectionTreeRow"],
+  ): PinnedCollectionRef[] {
+    const fromRow =
+      row?.isCollection?.() || (row as any)?.type === "collection"
+        ? (row?.ref as Zotero.Collection | undefined)
+        : undefined;
+    const selected = state
+      ? currentSelectedTreeScopes(state.win).collections
+      : [];
+    if (fromRow?.key && fromRow.libraryID) {
+      const ref = collectionToRef(fromRow);
+      if (
+        selected.some(
+          (c) =>
+            c.libraryID === ref.libraryID &&
+            c.collectionKey === ref.collectionKey,
+        )
+      ) {
+        return selected;
+      }
+      return [ref];
+    }
+    return selected;
+  }
+
+  private registerMenuManagerMenus() {
+    if (this.menuIDs.length || !Zotero.MenuManager?.registerMenu) return;
+
+    const itemMenuId = `${config.addonRef}-workspace-item`;
+    try {
+      Zotero.MenuManager.registerMenu({
+        menuID: itemMenuId,
+        pluginID: config.addonID,
+        target: "main/library/item",
+        menus: [
+          {
+            menuType: "menuitem",
+            onShowing: (
+              event: Event,
+              context: _ZoteroTypes.MenuManager.LibraryMenuContext,
+            ) => {
+              const state = this.stateForMenuEvent(event, context);
+              const show =
+                this.resolveMenuRegularItems(state, context.items).length > 0;
+              context.menuElem.setAttribute(
+                "label",
+                getString("workspace-menu-pin-items"),
+              );
+              if (typeof (context as any).setVisible === "function") {
+                (context as any).setVisible(show);
+              } else {
+                context.setEnabled(show);
+              }
+            },
+            onCommand: (
+              event: Event,
+              context: _ZoteroTypes.MenuManager.LibraryMenuContext,
+            ) => {
+              const state = this.stateForMenuEvent(event, context);
+              const items = this.resolveMenuRegularItems(state, context.items);
+              if (!state || !items.length) return;
+              void this.pinItemsFromMenu(state, items, false);
+            },
+          },
+          {
+            menuType: "menuitem",
+            onShowing: (
+              event: Event,
+              context: _ZoteroTypes.MenuManager.LibraryMenuContext,
+            ) => {
+              const state = this.stateForMenuEvent(event, context);
+              const show =
+                this.resolveMenuRegularItems(state, context.items).length > 0;
+              context.menuElem.setAttribute(
+                "label",
+                getString("workspace-menu-new-items"),
+              );
+              if (typeof (context as any).setVisible === "function") {
+                (context as any).setVisible(show);
+              } else {
+                context.setEnabled(show);
+              }
+            },
+            onCommand: (
+              event: Event,
+              context: _ZoteroTypes.MenuManager.LibraryMenuContext,
+            ) => {
+              const state = this.stateForMenuEvent(event, context);
+              const items = this.resolveMenuRegularItems(state, context.items);
+              if (!state || !items.length) return;
+              void this.pinItemsFromMenu(state, items, true);
+            },
+          },
+        ],
+      });
+      this.menuIDs.push(itemMenuId);
+    } catch (error) {
+      ztoolkit.log(
+        "[Glossa] workspace item MenuManager register failed",
+        error,
+      );
+    }
+
+    const colMenuId = `${config.addonRef}-workspace-collection`;
+    try {
+      Zotero.MenuManager.registerMenu({
+        menuID: colMenuId,
+        pluginID: config.addonID,
+        target: "main/library/collection",
+        menus: [
+          {
+            menuType: "menuitem",
+            onShowing: (
+              event: Event,
+              context: _ZoteroTypes.MenuManager.LibraryMenuContext,
+            ) => {
+              const state = this.stateForMenuEvent(event, context);
+              const show =
+                this.resolveMenuCollections(state, context.collectionTreeRow)
+                  .length > 0;
+              context.menuElem.setAttribute(
+                "label",
+                getString("workspace-menu-pin-collection"),
+              );
+              if (typeof (context as any).setVisible === "function") {
+                (context as any).setVisible(show);
+              } else {
+                context.setEnabled(show);
+              }
+            },
+            onCommand: (
+              event: Event,
+              context: _ZoteroTypes.MenuManager.LibraryMenuContext,
+            ) => {
+              const state = this.stateForMenuEvent(event, context);
+              const cols = this.resolveMenuCollections(
+                state,
+                context.collectionTreeRow,
+              );
+              if (!state || !cols.length) return;
+              void this.pinCollectionsFromMenu(state, cols);
+            },
+          },
+        ],
+      });
+      this.menuIDs.push(colMenuId);
+    } catch (error) {
+      ztoolkit.log(
+        "[Glossa] workspace collection MenuManager register failed",
+        error,
+      );
+    }
+  }
 
   private registerContextMenus(state: WindowHostState) {
     const doc = state.win.document;

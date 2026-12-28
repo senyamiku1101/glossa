@@ -20,14 +20,37 @@ function text(key: string, fallback: string) {
 function report(error: unknown) {
   ztoolkit.log("[Glossa] Markdown action failed", error);
 }
+function activeMainWindow(): _ZoteroTypes.MainWindow | undefined {
+  try {
+    const mains = Zotero.getMainWindows?.();
+    if (
+      typeof Services !== "undefined" &&
+      typeof Services?.wm?.getMostRecentWindow === "function"
+    ) {
+      const recent = Services.wm.getMostRecentWindow(
+        "navigator:browser",
+      ) as _ZoteroTypes.MainWindow | null;
+      if (recent && (!Array.isArray(mains) || mains.includes(recent))) {
+        return recent;
+      }
+    }
+    return Zotero.getMainWindow?.();
+  } catch {
+    try {
+      return Zotero.getMainWindow?.();
+    } catch {
+      return undefined;
+    }
+  }
+}
 function alertText(message: string) {
-  Zotero.alert(Zotero.getMainWindow(), "Glossa", message);
+  Zotero.alert(activeMainWindow() as any, "Glossa", message);
 }
 function confirmText(message: string): boolean {
   try {
     if (typeof Services !== "undefined" && Services?.prompt?.confirm) {
       return Services.prompt.confirm(
-        Zotero.getMainWindow() as any,
+        activeMainWindow() as any,
         "Glossa",
         message,
       );
@@ -42,20 +65,29 @@ function settings() {
 }
 function currentReaderPdf(): Zotero.Item | undefined {
   try {
-    const win = Zotero.getMainWindow() as unknown as {
-      Zotero_Tabs?: { selectedID: string; selectedType: string };
-    };
-    const tabs = win?.Zotero_Tabs;
-    if (!tabs || tabs.selectedType !== "reader") return undefined;
     const readerApi = (
       Zotero as unknown as {
         Reader?: { getByTabID(id: string): { itemID?: number } | undefined };
       }
     ).Reader;
-    const itemID = readerApi?.getByTabID(tabs.selectedID)?.itemID;
-    if (!itemID) return undefined;
-    const item = Zotero.Items.get(itemID);
-    if (item && item.isPDFAttachment()) return item;
+    const ordered: unknown[] = [];
+    const focused = activeMainWindow();
+    if (focused) ordered.push(focused);
+    for (const w of Zotero.getMainWindows?.() || []) {
+      if (!ordered.includes(w)) ordered.push(w);
+    }
+    for (const candidate of ordered) {
+      const tabs = (
+        candidate as {
+          Zotero_Tabs?: { selectedID: string; selectedType: string };
+        }
+      )?.Zotero_Tabs;
+      if (!tabs || tabs.selectedType !== "reader") continue;
+      const itemID = readerApi?.getByTabID(tabs.selectedID)?.itemID;
+      if (!itemID) continue;
+      const item = Zotero.Items.get(itemID);
+      if (item && item.isPDFAttachment()) return item;
+    }
   } catch (error) {
     ztoolkit.log("[Glossa] markdown current-reader lookup failed", error);
   }
@@ -180,9 +212,70 @@ export async function deleteSelectionInteractive(
   }
 }
 const windows = new Map<Window, () => void>();
+const viewCleanups = new Map<object, { win: Window; dispose: () => void }>();
 const menuIDs: string[] = [];
 const TOOLBAR_WIDGET_ID = `${config.addonRef}-bgtasks-toolbar`;
 let menusRegistered = false;
+let viewSeq = 0;
+
+function mountToolbarWidget(
+  win: Window,
+  toolbar: Element,
+  id: string,
+): () => void {
+  toolbar.querySelector?.(".glossa-bgtasks-toolbar")?.remove?.();
+  const widget = createBackgroundTasksWidget(win, { mode: "toolbar" });
+  widget.root.id = id;
+  const found = toolbar.querySelector?.(
+    "#zotero-tb-search, .zotero-tb-search, #zotero-tb-search-textbox, .zotero-tb-search-textbox, search-textbox, #zotero-tb-sync, .zotero-tb-sync",
+  );
+  let anchor: Element | null = found || null;
+  while (anchor?.parentElement && anchor.parentElement !== toolbar) {
+    anchor = anchor.parentElement;
+  }
+  if (anchor && anchor.parentNode === toolbar) {
+    toolbar.insertBefore(widget.root, anchor);
+  } else {
+    toolbar.append(widget.root);
+  }
+  return () => widget.dispose();
+}
+
+export function registerMarkdownLibraryView(
+  win: _ZoteroTypes.MainWindow,
+  libraryView: {
+    getElement?: (id: string) => HTMLElement | null;
+    querySelector?: (selector: string) => Element | null;
+  },
+) {
+  if (!libraryView || viewCleanups.has(libraryView)) return;
+  try {
+    ensureStylesheet?.(win);
+  } catch (error) {
+    report(error);
+  }
+  const toolbar =
+    libraryView.getElement?.("zotero-items-toolbar") ||
+    libraryView.querySelector?.(".zotero-items-toolbar, #zotero-items-toolbar");
+  if (!toolbar) return;
+  const id =
+    toolbar.id === "zotero-items-toolbar"
+      ? TOOLBAR_WIDGET_ID
+      : `${TOOLBAR_WIDGET_ID}-${++viewSeq}`;
+  const dispose = mountToolbarWidget(win, toolbar, id);
+  viewCleanups.set(libraryView, { win, dispose });
+}
+
+export function unregisterMarkdownLibraryView(
+  _win: Window,
+  libraryView: object,
+) {
+  const entry = viewCleanups.get(libraryView);
+  if (!entry) return;
+  viewCleanups.delete(libraryView);
+  entry.dispose();
+}
+
 export function registerMarkdownUI(win: _ZoteroTypes.MainWindow) {
   if (windows.has(win)) return;
   const cleanups: (() => void)[] = [];
@@ -191,26 +284,12 @@ export function registerMarkdownUI(win: _ZoteroTypes.MainWindow) {
   } catch (error) {
     report(error);
   }
+  // On Zotero 7–10 the single items toolbar lives directly in the main window.
+  // On Zotero 11 each `<library-view>` mounts its own widget via `onLibraryViewLoad`.
   const toolbar = win.document.getElementById("zotero-items-toolbar");
-  if (toolbar) {
+  if (toolbar && !toolbar.closest?.("library-view")) {
     win.document.getElementById(TOOLBAR_WIDGET_ID)?.remove();
-    const widget = createBackgroundTasksWidget(win, { mode: "toolbar" });
-    widget.root.id = TOOLBAR_WIDGET_ID;
-    const found =
-      toolbar.querySelector("#zotero-tb-search") ||
-      toolbar.querySelector("#zotero-tb-search-textbox") ||
-      toolbar.querySelector("search-textbox") ||
-      toolbar.querySelector("#zotero-tb-sync");
-    let anchor: Element | null = found;
-    while (anchor?.parentElement && anchor.parentElement !== toolbar) {
-      anchor = anchor.parentElement;
-    }
-    if (anchor && anchor.parentNode === toolbar) {
-      toolbar.insertBefore(widget.root, anchor);
-    } else {
-      toolbar.append(widget.root);
-    }
-    cleanups.push(() => widget.dispose());
+    cleanups.push(mountToolbarWidget(win, toolbar, TOOLBAR_WIDGET_ID));
   }
   if (!menusRegistered && Zotero.MenuManager) {
     for (const target of ["item", "collection"] as const) {
@@ -301,10 +380,20 @@ export function registerMarkdownUI(win: _ZoteroTypes.MainWindow) {
   windows.set(win, () => cleanups.forEach((fn) => fn()));
 }
 export function unregisterMarkdownUI(win: Window) {
+  for (const [lv, entry] of [...viewCleanups]) {
+    if (entry.win === win) {
+      viewCleanups.delete(lv);
+      entry.dispose();
+    }
+  }
   windows.get(win)?.();
   windows.delete(win);
 }
 export function disposeMarkdownUI() {
+  for (const [lv, entry] of [...viewCleanups]) {
+    viewCleanups.delete(lv);
+    entry.dispose();
+  }
   for (const win of windows.keys()) unregisterMarkdownUI(win);
   for (const id of menuIDs.splice(0)) Zotero.MenuManager?.unregisterMenu(id);
   menusRegistered = false;
@@ -587,8 +676,15 @@ export function createBackgroundTasksWidget(
             const attachment =
               source &&
               (await findHostedAttachment(source, row.hostedAttachmentKey));
-            if (attachment)
-              await Zotero.getActiveZoteroPane()?.viewAttachment(attachment.id);
+            if (attachment) {
+              const winPane = (win as any)?.ZoteroPane;
+              const targetPane =
+                winPane &&
+                ("libraryView" in winPane ? winPane.libraryView : true)
+                  ? winPane
+                  : Zotero.getActiveZoteroPane?.();
+              await targetPane?.viewAttachment?.(attachment.id);
+            }
           },
         );
       list.append(item);

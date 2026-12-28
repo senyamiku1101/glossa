@@ -1,12 +1,12 @@
 # Glossa
 
-Fully open-source AI assistant for [Zotero](https://www.zotero.org/) 7–10.
+Fully open-source AI assistant for [Zotero](https://www.zotero.org/) 7–11.
 
 There is **no Pro edition**, no encrypted module, and no license server. If a feature exists, its TypeScript is in this repository.
 
 [![Release](https://img.shields.io/github/v/release/senyamiku1101/glossa?style=flat-square&label=release)](https://github.com/senyamiku1101/glossa/releases/latest)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
-[![Zotero 7–10](https://img.shields.io/badge/Zotero-7%E2%80%9310-blue?style=flat-square)](https://www.zotero.org/)
+[![Zotero 7–11](https://img.shields.io/badge/Zotero-7%E2%80%9311-blue?style=flat-square)](https://www.zotero.org/)
 [![Using Zotero Plugin Template](https://img.shields.io/badge/Using-Zotero%20Plugin%20Template-blue?style=flat-square&logo=github)](https://github.com/windingwind/zotero-plugin-template)
 
 - English: [Install](#install) · [Updates](#updates) · [Privacy](#privacy-and-data) · [Compatibility](#compatibility) · [Changelog](CHANGELOG.md) · [Development](#install-for-development)
@@ -23,7 +23,7 @@ The product centers on evidence checks, method maps, and a local record of the d
 ## Install
 
 1. Download the latest `glossa.xpi` from the [Releases page](https://github.com/senyamiku1101/glossa/releases/latest).
-2. In Zotero 7–10 open **Tools → Plugins**, click the gear button, choose **Install Plugin From File…**, and select the downloaded XPI.
+2. In Zotero 7–11 open **Tools → Plugins**, click the gear button, choose **Install Plugin From File…**, and select the downloaded XPI.
 3. Open **Edit → Settings → Glossa**, choose a provider preset (or type any compatible base URL), enter the API key and model, then press **Test**.
 
 Glossa has no account or service of its own: API keys are stored in Zotero's login manager, and requests go directly from your machine to the provider you configure.
@@ -45,7 +45,7 @@ Builds before 0.2.18 pointed at a placeholder repository address, so they cannot
 
 ## Compatibility
 
-Zotero 7, 8, 9 and 10 (`strict_min_version` 7.0, `strict_max_version` 10.*). Any host that speaks OpenAI Chat Completions, OpenAI Responses or Anthropic Messages works, including compatible relays.
+Zotero 7, 8, 9, 10 and 11 (`strict_min_version` 7.0, `strict_max_version` 11.*). Any host that speaks OpenAI Chat Completions, OpenAI Responses or Anthropic Messages works, including compatible relays.
 
 ## Features (v0.4)
 
@@ -200,7 +200,7 @@ PDF 复制入库，不移动源文件。已有 PDF 时跳过；只按标题命�
 ### 安装与更新
 
 1. 从 [Releases](https://github.com/senyamiku1101/glossa/releases/latest) 下载最新 `glossa.xpi`。
-2. Zotero 7–10 中打开 **工具 → 插件**，点齿轮按钮选择 **从文件安装插件…**，选中该 XPI。
+2. Zotero 7–11 中打开 **工具 → 插件**，点齿轮按钮选择 **从文件安装插件…**，选中该 XPI。
 3. 打开 **编辑 → 设置 → Glossa**，选择服务预设（或填写兼容的 Base URL），填入密钥与模型，点「测试」即可。
 
 插件内置 GitHub Releases 更新源：发布新版本后，Zotero 会在常规插件更新检查（或 **工具 → 插件 → 齿轮 → 检查更新**）中发现并升级，不需要账号、服务器或订阅。0.2.18 之前的构建使用占位仓库地址，无法自动更新，需手动安装一次 0.2.18 或更高版本。

@@ -1,5 +1,6 @@
 import { config } from "../package.json";
 import { getString, initLocale } from "./utils/locale";
+import { getLoadedLibraryViews, type ZoteroLibraryView } from "./utils/reader";
 import { migrateLegacySecrets } from "./utils/secrets";
 import { createZToolkit } from "./utils/ztoolkit";
 import { chat } from "./modules/chat";
@@ -18,7 +19,9 @@ import {
 } from "./modules/markdownPrep/queue";
 import {
   disposeMarkdownUI,
+  registerMarkdownLibraryView,
   registerMarkdownUI,
+  unregisterMarkdownLibraryView,
   unregisterMarkdownUI,
 } from "./modules/markdownUI";
 import { disposeMcpServer, initMcpServer } from "./modules/mcp/server";
@@ -34,6 +37,8 @@ import {
 } from "./modules/readerOverlay";
 import { registerSidebar, unregisterSidebar } from "./modules/sidebar";
 import { workspace } from "./modules/workspace";
+
+let startupReady = false;
 
 async function onStartup() {
   await Promise.all([
@@ -86,13 +91,20 @@ async function onStartup() {
     ztoolkit.log("[Glossa] MCP server init failed", error);
   }
 
+  startupReady = true;
   await Promise.all(
-    Zotero.getMainWindows().map((win) => onMainWindowLoad(win)),
+    Zotero.getMainWindows().map(async (win) => {
+      await onMainWindowLoad(win);
+      for (const libraryView of getLoadedLibraryViews(win)) {
+        await onLibraryViewLoad(win, libraryView);
+      }
+    }),
   );
   addon.data.initialized = true;
 }
 
 async function onMainWindowLoad(win: _ZoteroTypes.MainWindow) {
+  if (!startupReady) return;
   addon.data.ztoolkit ||= createZToolkit();
   win.MozXULElement.insertFTLIfNeeded(`${config.addonRef}-mainWindow.ftl`);
   chat.register(win);
@@ -105,6 +117,39 @@ async function onMainWindowLoad(win: _ZoteroTypes.MainWindow) {
     workspace.register(win);
   } catch (error) {
     ztoolkit.log("[Glossa] workspace registration failed", error);
+  }
+}
+
+async function onLibraryViewLoad(
+  win: _ZoteroTypes.MainWindow,
+  libraryView: ZoteroLibraryView,
+) {
+  if (!startupReady) return;
+  try {
+    registerMarkdownLibraryView(win, libraryView);
+  } catch (error) {
+    ztoolkit.log("[Glossa] markdown library view registration failed", error);
+  }
+  try {
+    workspace.onLibraryViewLoad(win, libraryView);
+  } catch (error) {
+    ztoolkit.log("[Glossa] workspace library view registration failed", error);
+  }
+}
+
+async function onLibraryViewUnload(
+  win: Window,
+  libraryView: ZoteroLibraryView,
+) {
+  try {
+    workspace.onLibraryViewUnload(win, libraryView);
+  } catch (error) {
+    ztoolkit.log("[Glossa] workspace library view unregister failed", error);
+  }
+  try {
+    unregisterMarkdownLibraryView(win, libraryView);
+  } catch (error) {
+    ztoolkit.log("[Glossa] markdown library view unregister failed", error);
   }
 }
 
@@ -123,6 +168,7 @@ async function onMainWindowUnload(win: Window) {
 }
 
 function onShutdown() {
+  startupReady = false;
   runner.stop();
   try {
     disposeMcpServer();
@@ -163,6 +209,9 @@ function registerPrefs() {
     src: rootURI + "content/preferences.xhtml",
     label: getString("prefs-title"),
     image: `chrome://${config.addonRef}/content/icons/favicon.svg`,
+    scripts: [
+      `chrome://${config.addonRef}/content/scripts/${config.addonRef}-preferences.js`,
+    ],
     stylesheets: [`chrome://${config.addonRef}/content/preferences.css`],
   });
 }
@@ -172,5 +221,7 @@ export default {
   onShutdown,
   onMainWindowLoad,
   onMainWindowUnload,
+  onLibraryViewLoad,
+  onLibraryViewUnload,
   onPrefsEvent,
 };

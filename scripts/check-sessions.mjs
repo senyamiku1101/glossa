@@ -682,6 +682,7 @@ console.log(
     "src/modules/sidebar.ts",
     {
       "../../package.json": { config: { addonRef: "glossa" } },
+      "../utils/reader": { getFocusedMainWindow: () => undefined },
       "./workspace": {
         workspace: {
           addContextFromReader(...args) {

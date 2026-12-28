@@ -4,6 +4,36 @@ All notable changes to Glossa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.3] - 2026-12-28
+
+### Added
+
+- **Zotero 11 compatibility (`strict_max_version: 11.*`)**:
+  - Updated `addon/bootstrap.js` to load the plugin bundle via Firefox 153's
+    `Services.scriptloader.loadSubScriptWithOptions(..., { target, allowUnsafeURL: true })`
+    (with automatic fallback to `loadSubScript` on Zotero 7–10) and wired Zotero
+    11's `onLibraryViewLoad` / `onLibraryViewUnload` lifecycle hooks.
+  - Added multi-window and multi-library-tab `<library-view>` support across
+    the global Glossa dock, Background Tasks toolbar widget, library selection
+    tracking, and `Zotero.MenuManager` item/collection context menus, including
+    clean teardown when Zotero 11 unloads background library tabs.
+  - Migrated Settings pane initialization off inline `onload` markup into a
+    bundled external script (`glossa-preferences.js`) registered via
+    `Zotero.PreferencePanes.register({ scripts })` to comply with Firefox 153's
+    chrome baseline CSP.
+
+### Fixed
+
+- Scoped global dock right-edge geometry, `sidenav` measurement, reader
+  in-place page jumps, and `Ctrl+/` keyboard shortcuts per main window and
+  active `<library-view>`, preventing cross-window selection leakage when a
+  Zotero 11 window has no library tab open.
+- Handled Firefox 153 strict presence-based boolean XUL attributes (`collapsed`
+  and `disabled`) via boolean properties, `hasAttribute`, and `toggleAttribute`.
+- Hardened year extraction in chat context and MCP helpers for Zotero 11
+  extended date formats (approximate and range CE dates parse cleanly while BCE
+  and negative dates are not misread as positive CE years).
+
 ## [0.4.2] - 2026-12-22
 
 **升级提示**：外部 MCP 默认改为研究模式（9–12 个工具）。如需原工具名和管理功能，请在「设置 → Glossa → MCP 服务」切换到完整模式，并检查已启用的权限。笔记、文献导入及本地 PDF 读取需分别授权，设置后请刷新客户端工具列表或重连。PDF 由外部 Agent 下载；启用自动转换后，新附件会提交给所配置的解析服务。

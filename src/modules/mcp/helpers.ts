@@ -250,7 +250,14 @@ export async function runInTransaction<T>(fn: () => Promise<T>): Promise<T> {
 
 export function extractYear(dateStr: string | undefined): number | undefined {
   if (!dateStr) return undefined;
-  const match = /\b(1[5-9]\d{2}|20\d{2}|21\d{2})\b/.exec(String(dateStr));
+  const str = String(dateStr).trim();
+  if (
+    /^\s*-\d/.test(str) ||
+    /\b(?:BCE|BC|B\.C\.E\.|B\.C\.)(?![A-Za-z])/i.test(str)
+  ) {
+    return undefined;
+  }
+  const match = /(?<!-)\b(1[0-9]\d{2}|20\d{2}|21\d{2})\b/.exec(str);
   return match ? Number(match[1]) : undefined;
 }
 

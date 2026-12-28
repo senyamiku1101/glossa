@@ -318,10 +318,21 @@ async function collectContext(
   return pack;
 }
 
-/** "year" is not an item field; it is the first part of the parsed date. */
+/** "year" is not an item field; parse CE years safely across Zotero 7–11 dates. */
 function getYear(item?: Zotero.Item) {
-  const year = String(item?.getField("date", true, true) || "").slice(0, 4);
-  return /^\d{4}$/.test(year) && year !== "0000" ? year : "";
+  const parsed = String(item?.getField("date", true, true) || "").trim();
+  if (parsed.startsWith("-")) return "";
+  const head = parsed.slice(0, 4);
+  if (/^\d{4}$/.test(head) && head !== "0000") return head;
+  const raw = String(item?.getField("date") || "").trim();
+  if (
+    /^\s*-\d/.test(raw) ||
+    /\b(?:BCE|BC|B\.C\.E\.|B\.C\.)(?![A-Za-z])/i.test(raw)
+  ) {
+    return "";
+  }
+  const match = /(?<!-)\b(1[0-9]\d{2}|20\d{2}|21\d{2})\b/.exec(raw);
+  return match ? match[1] : "";
 }
 
 type DocIndex = {

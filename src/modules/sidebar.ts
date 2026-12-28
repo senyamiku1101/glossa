@@ -7,6 +7,7 @@
  */
 import { config } from "../../package.json";
 import type { ContextItemInput } from "../utils/contextTray";
+import { getFocusedMainWindow } from "../utils/reader";
 import type { Target } from "./context";
 import { workspace } from "./workspace";
 
@@ -67,6 +68,6 @@ export function revealSidebar(
   const readerWin = (reader as any)?._iframeWindow?.top as Window | undefined;
   const mainWin =
     Zotero.getMainWindows().find((w) => w === readerWin) ||
-    Zotero.getMainWindow();
+    getFocusedMainWindow();
   workspace.reveal(mainWin);
 }

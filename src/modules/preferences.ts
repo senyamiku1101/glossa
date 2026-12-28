@@ -72,8 +72,14 @@ type Control = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
 type MenuItem =
   "separator" | { label: string; disabled?: boolean; onCommand?: () => void };
 
-/** Called from the pane's onload; runs each time the pane is opened. */
+/** Called from the preference pane script; runs once per mounted pane. */
 export function initPreferencesPane(win: Window) {
+  const root = win.document?.getElementById?.(
+    `${ref}-preferences`,
+  ) as HTMLElement | null;
+  if (!root) return;
+  if (root.dataset?.glossaPrefsMounted === "1") return;
+  if (root.dataset) root.dataset.glossaPrefsMounted = "1";
   new PreferencesPane(win).init();
 }
 
@@ -794,7 +800,7 @@ class PreferencesPane {
       }
       const entry = this.doc.createXULElement("menuitem");
       entry.setAttribute("label", item.label);
-      if (item.disabled) entry.setAttribute("disabled", "true");
+      if (item.disabled) entry.toggleAttribute("disabled", true);
       if (item.onCommand) entry.addEventListener("command", item.onCommand);
       popup.append(entry);
     }

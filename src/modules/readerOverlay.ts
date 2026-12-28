@@ -9,7 +9,7 @@
 import { config } from "../../package.json";
 import { getString } from "../utils/locale";
 import { getPref, setPref } from "../utils/prefs";
-import { asItem } from "../utils/reader";
+import { asItem, getFocusedMainWindow } from "../utils/reader";
 import { targetFor, type Target } from "./context";
 import {
   pickVisualTargetAtPoint,
@@ -682,8 +682,15 @@ function isContextPaneCollapsedForWindow(win: Window | undefined): boolean {
         "zotero-context-pane",
       ) as HTMLElement | null);
     if (!pane) return true;
-    const attr = pane.getAttribute("collapsed");
-    if (attr !== null && attr !== "false") return true;
+    if (typeof (pane as any).collapsed === "boolean") {
+      return Boolean((pane as any).collapsed);
+    }
+    if (Number((Zotero as any)?.platformMajorVersion) >= 140) {
+      if (pane.hasAttribute("collapsed")) return true;
+    } else {
+      const attr = pane.getAttribute("collapsed");
+      if (attr !== null && attr !== "false") return true;
+    }
     return pane.getBoundingClientRect().width <= 2;
   } catch {
     return false;
@@ -695,7 +702,7 @@ function resolveMainWindowForToolbarDoc(doc: Document): Window | undefined {
   const mains = safe(() => Zotero.getMainWindows()) || [];
   return (
     mains.find((w) => w === topWin || w === doc.defaultView) ||
-    safe(() => Zotero.getMainWindow())
+    safe(() => getFocusedMainWindow())
   );
 }
 
