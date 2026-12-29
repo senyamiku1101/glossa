@@ -1181,6 +1181,9 @@ export async function streamPopupTranslation(options: {
   onCancelReady: (cancel: () => void) => void;
   stopped: () => boolean;
 }): Promise<PopupTranslationResult> {
+  if (typeof waitForConfigIdle === "function") {
+    await waitForConfigIdle();
+  }
   const config = readActiveConfig();
   const system = systemFor(config);
   const gloss = await safeSnapshot();
@@ -1302,6 +1305,9 @@ export async function streamPopupReview(options: {
   error?: string;
 }> {
   try {
+    if (typeof waitForConfigIdle === "function") {
+      await waitForConfigIdle();
+    }
     const { review } = translationProfiles("review");
     const gloss = await safeSnapshot();
     if (options.stopped()) return { ok: false, text: "", aborted: true };

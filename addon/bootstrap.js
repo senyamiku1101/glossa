@@ -19,6 +19,12 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
   const ctx = { rootURI };
   ctx._globalThis = ctx;
 
+  try {
+    Services.obs?.notifyObservers?.(null, "startupcache-invalidate");
+  } catch {
+    // Best-effort cache invalidation.
+  }
+
   const scriptURL = `${rootURI}content/scripts/__addonRef__.js`;
   if (typeof Services.scriptloader.loadSubScriptWithOptions === "function") {
     Services.scriptloader.loadSubScriptWithOptions(scriptURL, {
@@ -63,6 +69,12 @@ async function shutdown({ id, version, resourceURI, rootURI }, reason) {
   if (chromeHandle) {
     chromeHandle.destruct();
     chromeHandle = null;
+  }
+
+  try {
+    Services.obs?.notifyObservers?.(null, "startupcache-invalidate");
+  } catch {
+    // Best-effort cache invalidation.
   }
 }
 

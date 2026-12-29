@@ -169,6 +169,10 @@ class MockElement {
       ) {
         return true;
       }
+      if (part === "[data-pref]" && this.dataset.pref !== undefined)
+        return true;
+      const prefEq = /^\[data-pref="([^"]+)"\]$/.exec(part);
+      if (prefEq && this.dataset.pref === prefEq[1]) return true;
       if (this.localName === part.toLowerCase()) return true;
     }
     return false;
@@ -247,6 +251,7 @@ function createMockDoc() {
   const runBootstrap = async (hasWithOptions) => {
     const calls = [];
     const hookEvents = [];
+    const obsNotifications = [];
     const sandbox = {
       APP_SHUTDOWN: 2,
       Components: {
@@ -261,6 +266,11 @@ function createMockDoc() {
       },
       Services: {
         io: { newURI: (s) => s },
+        obs: {
+          notifyObservers: (subject, topic) => {
+            obsNotifications.push([subject, topic]);
+          },
+        },
         scriptloader: {
           ...(hasWithOptions
             ? {
@@ -293,7 +303,7 @@ function createMockDoc() {
     await sandbox.startup(
       {
         id: "glossa@openzotero.org",
-        version: "0.4.3",
+        version: "0.4.4",
         rootURI: "jar:file:///x.xpi!/",
       },
       1,
@@ -308,7 +318,15 @@ function createMockDoc() {
       { window: fakeWin, libraryView: fakeLv },
       1,
     );
-    return { calls, hookEvents };
+    await sandbox.shutdown(
+      {
+        id: "glossa@openzotero.org",
+        version: "0.4.4",
+        rootURI: "jar:file:///x.xpi!/",
+      },
+      1,
+    );
+    return { calls, hookEvents, obsNotifications };
   };
 
   const z11 = await runBootstrap(true);
@@ -322,7 +340,11 @@ function createMockDoc() {
   assert.equal(z11.calls[0].opts.target.rootURI, "jar:file:///x.xpi!/");
   assert.deepEqual(
     z11.hookEvents.map((e) => e[0]),
-    ["startup", "lvLoad", "lvUnload"],
+    ["startup", "lvLoad", "lvUnload", "shutdown"],
+  );
+  assert.deepEqual(
+    z11.obsNotifications.map(([, topic]) => topic),
+    ["startupcache-invalidate", "startupcache-invalidate"],
   );
 
   const zLegacy = await runBootstrap(false);
@@ -917,6 +939,653 @@ function createMockDoc() {
   assert.equal(helpers.extractYear("-0428"), undefined);
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: Zotero 11 async-only Services.logins (no findLogins/modifyLogin/removeLogin)
+//         + PreferencesPane un-blurred input flushing
+// ---------------------------------------------------------------------------
+{
+  const origin = "chrome://glossa";
+  const realm = "Glossa";
+  const store = new Map([
+    [
+      "api.key",
+      {
+        origin,
+        httpRealm: realm,
+        username: "api.key",
+        password: "sk-initial-api",
+      },
+    ],
+    [
+      "profile:p-deepseek:api",
+      {
+        origin,
+        httpRealm: realm,
+        username: "profile:p-deepseek:api",
+        password: "sk-deepseek-key",
+      },
+    ],
+    [
+      "profile:p-argon:api",
+      {
+        origin,
+        httpRealm: realm,
+        username: "profile:p-argon:api",
+        password: "sk-argon-key",
+      },
+    ],
+  ]);
+  const calls = [];
+  let failEmbedWrite = false;
+  let seq = 0;
+
+  // Strictly async-only Firefox 153 login manager: ZERO synchronous methods!
+  const asyncLogins = {
+    initializationPromise: Promise.resolve(),
+    searchLoginsAsync: async (matchData) => {
+      calls.push(["searchLoginsAsync", matchData.origin, matchData.httpRealm]);
+      return [...store.values()].filter(
+        (l) =>
+          (!matchData.origin || l.origin === matchData.origin) &&
+          (!matchData.httpRealm || l.httpRealm === matchData.httpRealm),
+      );
+    },
+    addLoginAsync: async (login) => {
+      calls.push(["addLoginAsync", login.username]);
+      if (failEmbedWrite && login.username === "embed.key") {
+        throw new Error("embed write blocked");
+      }
+      store.set(login.username, login);
+      return login;
+    },
+    modifyLoginAsync: async (oldLogin, newLogin) => {
+      calls.push(["modifyLoginAsync", newLogin.username]);
+      assert.equal(oldLogin, store.get(newLogin.username));
+      if (failEmbedWrite && newLogin.username === "embed.key") {
+        throw new Error("embed write blocked");
+      }
+      store.set(newLogin.username, newLogin);
+      return newLogin;
+    },
+    removeLoginAsync: async (login) => {
+      calls.push(["removeLoginAsync", login.username]);
+      store.delete(login.username);
+    },
+  };
+
+  const prefs = new Map([
+    ["api.protocol", "anthropic-messages"],
+    ["api.url", "https://api.deepseek.com/anthropic"],
+    ["api.urlMode", "base"],
+    ["api.model", "deepseek-flash"],
+    ["profiles.active", "p-deepseek"],
+  ]);
+
+  const configMod = await loadTs("src/utils/config.ts", {});
+  prefs.set(
+    "profiles",
+    JSON.stringify([
+      {
+        id: "p-deepseek",
+        name: "deepseek",
+        config: {
+          ...configMod.DEFAULT_CONFIG,
+          protocol: "anthropic-messages",
+          url: "https://api.deepseek.com/anthropic",
+          model: "deepseek-flash",
+        },
+      },
+      {
+        id: "p-argon",
+        name: "argon",
+        config: {
+          ...configMod.DEFAULT_CONFIG,
+          protocol: "openai-responses",
+          url: "https://api.openai.com",
+          model: "gpt-5",
+        },
+      },
+    ]),
+  );
+
+  const secretsMod = await loadTs(
+    "src/utils/secrets.ts",
+    {
+      "../../package.json": {
+        config: {
+          addonRef: "glossa",
+          addonName: "Glossa",
+          prefsPrefix: "extensions.zotero.glossa",
+        },
+      },
+    },
+    {
+      Services: { logins: asyncLogins },
+      Components: {
+        Constructor: () =>
+          class LoginInfo {
+            constructor(o, formActionOrigin, r, username, password) {
+              Object.assign(this, {
+                origin: o,
+                formActionOrigin,
+                httpRealm: r,
+                username,
+                password,
+              });
+            }
+          },
+      },
+      Zotero: { Prefs: { get: () => undefined, clear: () => {} } },
+      ztoolkit: { log: () => {} },
+    },
+  );
+
+  const settingsMod = await loadTs(
+    "src/modules/settings.ts",
+    {
+      "../utils/prefs": {
+        getPref: (k) => prefs.get(k),
+        setPref: (k, v) => prefs.set(k, v),
+      },
+      "../utils/secrets": secretsMod,
+      "../utils/config": configMod,
+    },
+    {
+      Zotero: { Utilities: { randomString: () => `gen-${++seq}` } },
+    },
+  );
+
+  // 1. Startup hydration reads existing keys via searchLoginsAsync (no findLogins)
+  await secretsMod.migrateLegacySecrets();
+  assert.equal(secretsMod.getSecret("api.key"), "sk-initial-api");
+  assert.equal(secretsMod.getSecret("profile:p-argon:api"), "sk-argon-key");
+
+  // 2. Updating, clearing, and re-adding an API key uses modify/remove/addLoginAsync
+  await secretsMod.setSecret("api.key", "sk-updated-api");
+  assert.equal(secretsMod.getSecret("api.key"), "sk-updated-api");
+  assert.equal(store.get("api.key").password, "sk-updated-api");
+  assert(calls.some(([op, k]) => op === "modifyLoginAsync" && k === "api.key"));
+
+  await secretsMod.setSecret("embed.key", "sk-embed-1");
+  assert.equal(secretsMod.getSecret("embed.key"), "sk-embed-1");
+  await secretsMod.setSecret("embed.key", "");
+  assert.equal(secretsMod.getSecret("embed.key"), "");
+  assert.equal(store.has("embed.key"), false);
+  assert(
+    calls.some(([op, k]) => op === "removeLoginAsync" && k === "embed.key"),
+  );
+
+  // 3. saveCurrentAs (+ 保存当前配置), overwriteProfile, applyProfile, deleteProfile
+  const savedProfile = await settingsMod.saveCurrentAs("custom-z11");
+  assert.equal(savedProfile.name, "custom-z11");
+  assert.equal(
+    store.get(`profile:${savedProfile.id}:api`)?.password,
+    "sk-updated-api",
+  );
+  assert.equal(settingsMod.matchingProfileId(), savedProfile.id);
+
+  // Switch to argon
+  await settingsMod.applyProfile("p-argon");
+  assert.equal(prefs.get("api.model"), "gpt-5");
+  assert.equal(secretsMod.getSecret("api.key"), "sk-argon-key");
+  assert.equal(settingsMod.matchingProfileId(), "p-argon");
+
+  // Overwrite argon with modified model + key
+  prefs.set("api.model", "gpt-5.2");
+  await secretsMod.setSecret("api.key", "sk-argon-v2");
+  await settingsMod.overwriteProfile("p-argon");
+  assert.equal(store.get("profile:p-argon:api")?.password, "sk-argon-v2");
+  assert.equal(settingsMod.matchingProfileId(), "p-argon");
+
+  // Atomic rollback on second key failure
+  await secretsMod.setSecret("embed.key", "sk-embed-keep");
+  await secretsMod.setSecret("profile:p-deepseek:embed", "sk-embed-fail");
+  failEmbedWrite = true;
+  await assert.rejects(
+    () => settingsMod.applyProfile("p-deepseek"),
+    /embed write blocked/,
+  );
+  assert.equal(
+    store.get("api.key")?.password,
+    "sk-argon-v2",
+    "api.key must roll back on async embed write failure",
+  );
+  assert.equal(prefs.get("api.model"), "gpt-5.2");
+  failEmbedWrite = false;
+
+  // Delete profile removes both profile keys via removeLoginAsync
+  await settingsMod.deleteProfile(savedProfile.id);
+  assert.equal(store.has(`profile:${savedProfile.id}:api`), false);
+
+  // 4. PreferencesPane flushes un-blurred dirty API key & text input before saveProfile and on unload
+  const prefSrc =
+    (await readText("src/modules/preferences.ts")) +
+    "\nexport { PreferencesPane as TestPreferencesPane };\n";
+  const { outputText: prefJs } = ts.transpileModule(prefSrc, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  });
+  const prefExports = {};
+  const prefModObj = { exports: prefExports };
+  const alerts = [];
+  const prefDoc = createMockDoc();
+  const prefRoot = new MockElement("vbox", "glossa-preferences");
+  const apiKeyInput = new MockElement("input", "glossa-api-key");
+  apiKeyInput.value = "sk-argon-v2";
+  const modelInput = new MockElement("input", "glossa-api-model");
+  modelInput.dataset.pref = "api.model";
+  modelInput.value = "gpt-5.2";
+  prefRoot.append(apiKeyInput, modelInput);
+  prefDoc.documentElement.append(prefRoot);
+  const prefWin = {
+    document: prefDoc,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    addEventListener: () => {},
+  };
+
+  runInNewContext(prefJs, {
+    module: prefModObj,
+    exports: prefExports,
+    console,
+    require: (spec) => {
+      if (spec === "../../package.json") {
+        return {
+          config: {
+            addonRef: "glossa",
+            prefsPrefix: "extensions.zotero.glossa",
+          },
+        };
+      }
+      if (spec === "../utils/secrets") return secretsMod;
+      if (spec === "./settings") return settingsMod;
+      if (spec === "../utils/locale") return { getString: (k) => k };
+      if (spec === "../utils/prefs") {
+        return {
+          getPref: (k) => prefs.get(k),
+          setPref: (k, v) => prefs.set(k, v),
+        };
+      }
+      return {};
+    },
+    Services: {
+      prompt: {
+        prompt: (_w, _t, _q, box) => {
+          box.value = "unblurred-profile";
+          return true;
+        },
+        confirm: () => true,
+        alert: (_w, _t, msg) => alerts.push(msg),
+      },
+    },
+    Zotero: {
+      Prefs: {
+        get: (k) => prefs.get(k.replace(/^extensions\.zotero\.glossa\./, "")),
+        set: (k, v) =>
+          prefs.set(k.replace(/^extensions\.zotero\.glossa\./, ""), v),
+        registerObserver: () => 1,
+        unregisterObserver: () => {},
+      },
+    },
+    ztoolkit: { log: () => {} },
+  });
+
+  const pane = new prefModObj.exports.TestPreferencesPane(prefWin);
+  pane.refreshDerived = () => {};
+  pane.renderProfiles = () => {};
+  pane.bindPrefs();
+  pane.bindSecret("api-key", "api.key");
+
+  // User edits model + API key via `input` WITHOUT blurring (`change` never fires!)
+  modelInput.value = "gpt-5.3-instant";
+  modelInput.dispatch("input");
+  apiKeyInput.value = "sk-typed-without-blur";
+  apiKeyInput.dispatch("input");
+
+  // Clicking "+ 保存当前配置" flushes both un-blurred inputs before saving profile
+  await pane.saveProfile();
+  assert.equal(alerts.length, 0);
+  assert.equal(prefs.get("api.model"), "gpt-5.3-instant");
+  assert.equal(store.get("api.key")?.password, "sk-typed-without-blur");
+  const savedUnblurred = settingsMod
+    .getProfiles()
+    .find((p) => p.name === "unblurred-profile");
+  assert(savedUnblurred, "un-blurred profile must be saved");
+  assert.equal(savedUnblurred.config.model, "gpt-5.3-instant");
+  assert.equal(
+    store.get(`profile:${savedUnblurred.id}:api`)?.password,
+    "sk-typed-without-blur",
+  );
+
+  // Closing Settings without blurring flushes dirty API key + model via dispose()
+  modelInput.value = "gpt-5.4-on-close";
+  modelInput.dispatch("input");
+  apiKeyInput.value = "sk-saved-on-close";
+  apiKeyInput.dispatch("input");
+  pane.dispose();
+  await secretsMod.setSecret("embed.key", ""); // drains secretQueue
+  assert.equal(prefs.get("api.model"), "gpt-5.4-on-close");
+  assert.equal(store.get("api.key")?.password, "sk-saved-on-close");
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Hybrid Firefox 153 Services.logins (findLogins present but throws
+//         or returns empty, legacy chrome://glossa upgraded to https://,
+//         DOM reconciliation & retry on failed secret write)
+// ---------------------------------------------------------------------------
+{
+  const runHybridCase = async (findLoginsMode) => {
+    const legacyOrigin = "chrome://glossa";
+    const httpsOrigin = "https://glossa.openzotero.org";
+    const realm = "Glossa";
+    const records = [
+      {
+        origin: legacyOrigin,
+        formActionOrigin: null,
+        httpRealm: realm,
+        username: "api.key",
+        password: "sk-legacy-deepseek",
+      },
+      {
+        origin: legacyOrigin,
+        formActionOrigin: null,
+        httpRealm: realm,
+        username: "profile:p-deepseek:api",
+        password: "sk-legacy-deepseek",
+      },
+      {
+        origin: "https://other.example.com",
+        formActionOrigin: null,
+        httpRealm: "Other",
+        username: "api.key",
+        password: "unrelated-password",
+      },
+    ];
+    let findLoginsCalled = 0;
+    let blockWrites = false;
+
+    const hybridLogins = {
+      initializationPromise: Promise.resolve(),
+      findLogins: () => {
+        findLoginsCalled++;
+        if (findLoginsMode === "throw") {
+          throw new Error("NS_ERROR_NOT_IMPLEMENTED: findLogins deprecated");
+        }
+        return [];
+      },
+      getAllLogins: async () => [...records],
+      searchLoginsAsync: async () => {
+        throw new Error(
+          "searchLoginsAsync should not be preferred over getAllLogins",
+        );
+      },
+      addLoginAsync: async (login) => {
+        if (blockWrites) {
+          throw { message: "XPCOM login store temporarily unavailable" };
+        }
+        if (login.origin.startsWith("chrome://")) {
+          throw new Error("Invalid login origin scheme: chrome://");
+        }
+        records.push(login);
+        return login;
+      },
+      modifyLoginAsync: async (oldLogin, newLogin) => {
+        if (blockWrites) {
+          throw { message: "XPCOM login store temporarily unavailable" };
+        }
+        if (
+          oldLogin.origin.startsWith("chrome://") ||
+          newLogin.origin.startsWith("chrome://")
+        ) {
+          throw new Error("chrome:// origin cannot be modified in place");
+        }
+        const idx = records.indexOf(oldLogin);
+        assert(idx >= 0, "oldLogin must exist in store");
+        records[idx] = newLogin;
+        return newLogin;
+      },
+      removeLoginAsync: async (login) => {
+        const idx = records.indexOf(login);
+        if (idx >= 0) records.splice(idx, 1);
+      },
+    };
+
+    const configMod = await loadTs("src/utils/config.ts", {});
+    const prefs = new Map([
+      ["api.protocol", "anthropic-messages"],
+      ["api.url", "https://api.deepseek.com/anthropic"],
+      ["api.urlMode", "base"],
+      ["api.model", "deepseek-flash"],
+      ["profiles.active", "p-deepseek"],
+      [
+        "profiles",
+        JSON.stringify([
+          {
+            id: "p-deepseek",
+            name: "deepseek",
+            config: {
+              ...configMod.DEFAULT_CONFIG,
+              protocol: "anthropic-messages",
+              url: "https://api.deepseek.com/anthropic",
+              model: "deepseek-flash",
+            },
+          },
+        ]),
+      ],
+    ]);
+
+    const secretsMod = await loadTs(
+      "src/utils/secrets.ts",
+      {
+        "../../package.json": {
+          config: {
+            addonRef: "glossa",
+            addonName: "Glossa",
+            prefsPrefix: "extensions.zotero.glossa",
+          },
+        },
+      },
+      {
+        Services: { logins: hybridLogins },
+        Components: {
+          Constructor: () =>
+            class LoginInfo {
+              constructor(o, formActionOrigin, r, username, password) {
+                Object.assign(this, {
+                  origin: o,
+                  formActionOrigin,
+                  httpRealm: r,
+                  username,
+                  password,
+                });
+              }
+            },
+        },
+        Zotero: { Prefs: { get: () => undefined, clear: () => {} } },
+        ztoolkit: { log: () => {} },
+      },
+    );
+
+    const settingsMod = await loadTs(
+      "src/modules/settings.ts",
+      {
+        "../utils/prefs": {
+          getPref: (k) => prefs.get(k),
+          setPref: (k, v) => prefs.set(k, v),
+        },
+        "../utils/secrets": secretsMod,
+        "../utils/config": configMod,
+      },
+      {
+        Zotero: { Utilities: { randomString: () => "gen-hybrid" } },
+      },
+    );
+
+    // 1. Hydrate legacy chrome://glossa logins via getAllLogins without touching findLogins
+    await secretsMod.migrateLegacySecrets();
+    assert.equal(findLoginsCalled, 0, "findLogins must never be called");
+    assert.equal(secretsMod.getSecret("api.key"), "sk-legacy-deepseek");
+    assert.equal(
+      secretsMod.getSecret("profile:p-deepseek:api"),
+      "sk-legacy-deepseek",
+    );
+    assert.equal(settingsMod.readActiveConfig().keys.api, "sk-legacy-deepseek");
+    assert.equal(settingsMod.matchingProfileId(), "p-deepseek");
+
+    // 2. Updating api.key upgrades legacy chrome://glossa record to https://glossa.openzotero.org
+    await secretsMod.setSecret("api.key", "sk-deepseek-v2");
+    assert.equal(findLoginsCalled, 0);
+    assert.equal(secretsMod.getSecret("api.key"), "sk-deepseek-v2");
+    assert.equal(settingsMod.readActiveConfig().keys.api, "sk-deepseek-v2");
+    const activeEntries = records.filter(
+      (r) => r.username === "api.key" && r.httpRealm === realm,
+    );
+    assert.equal(activeEntries.length, 1);
+    assert.equal(activeEntries[0].origin, httpsOrigin);
+    assert.equal(activeEntries[0].password, "sk-deepseek-v2");
+
+    // 3. Profile match must NOT falsely match when api.key != profile:p-deepseek:api
+    assert.equal(settingsMod.matchingProfileId(), undefined);
+    await settingsMod.overwriteProfile("p-deepseek");
+    assert.equal(settingsMod.matchingProfileId(), "p-deepseek");
+    const profEntries = records.filter(
+      (r) => r.username === "profile:p-deepseek:api" && r.httpRealm === realm,
+    );
+    assert.equal(profEntries.length, 1);
+    assert.equal(profEntries[0].origin, httpsOrigin);
+    assert.equal(profEntries[0].password, "sk-deepseek-v2");
+
+    // 4. PreferencesPane reconciles non-empty DOM API key even when dirtySecrets is empty,
+    //    and preserves dirtySecrets + reports error inline when write fails.
+    const prefSrc =
+      (await readText("src/modules/preferences.ts")) +
+      "\nexport { PreferencesPane as TestPreferencesPane };\n";
+    const { outputText: prefJs } = ts.transpileModule(prefSrc, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+      },
+    });
+    const prefExports = {};
+    const prefModObj = { exports: prefExports };
+    const alerts = [];
+    const inlineErrors = [];
+    const prefDoc = createMockDoc();
+    const prefRoot = new MockElement("vbox", "glossa-preferences");
+    const apiKeyInput = new MockElement("input", "glossa-api-key");
+    const testOutput = new MockElement("div", "glossa-test-output");
+    prefRoot.append(apiKeyInput, testOutput);
+    prefDoc.documentElement.append(prefRoot);
+    const prefWin = {
+      document: prefDoc,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      addEventListener: () => {},
+    };
+
+    runInNewContext(prefJs, {
+      module: prefModObj,
+      exports: prefExports,
+      console,
+      require: (spec) => {
+        if (spec === "../../package.json") {
+          return {
+            config: {
+              addonRef: "glossa",
+              prefsPrefix: "extensions.zotero.glossa",
+            },
+          };
+        }
+        if (spec === "../utils/secrets") return secretsMod;
+        if (spec === "./settings") return settingsMod;
+        if (spec === "../utils/locale") return { getString: (k) => k };
+        if (spec === "../utils/prefs") {
+          return {
+            getPref: (k) => prefs.get(k),
+            setPref: (k, v) => prefs.set(k, v),
+          };
+        }
+        return {};
+      },
+      Services: {
+        prompt: {
+          alert: (_w, _t, msg) => alerts.push(msg),
+        },
+      },
+      Zotero: {
+        Prefs: {
+          get: (k) => prefs.get(k.replace(/^extensions\.zotero\.glossa\./, "")),
+          set: (k, v) =>
+            prefs.set(k.replace(/^extensions\.zotero\.glossa\./, ""), v),
+          registerObserver: () => 1,
+          unregisterObserver: () => {},
+        },
+      },
+      ztoolkit: {
+        log: () => {},
+        UI: {
+          appendElement: (spec) => {
+            if (spec?.properties?.textContent) {
+              inlineErrors.push(spec.properties.textContent);
+            }
+            return new MockElement(spec.tag || "div");
+          },
+        },
+      },
+    });
+
+    // XUL <vbox> mount idempotency uses attribute, not HTMLElement.dataset alone
+    const xulBox = new MockElement("vbox", "glossa-preferences");
+    xulBox.dataset = undefined;
+    xulBox.setAttribute("data-glossa-prefs-mounted", "1");
+    prefModObj.exports.initPreferencesPane({
+      document: { getElementById: () => xulBox },
+    });
+
+    const pane = new prefModObj.exports.TestPreferencesPane(prefWin);
+    pane.refreshDerived = () => {};
+    pane.renderProfiles = () => {};
+    pane.bindSecret("api-key", "api.key");
+
+    // Simulate non-empty value placed in DOM without firing `input` (dirtySecrets empty)
+    apiKeyInput.value = "sk-autofilled-reconciled";
+    await pane.flushPendingEdits();
+    assert.equal(
+      settingsMod.readActiveConfig().keys.api,
+      "sk-autofilled-reconciled",
+    );
+
+    // Failed write preserves dirty state and surfaces XPCOM error object message
+    blockWrites = true;
+    apiKeyInput.value = "sk-retry-after-error";
+    apiKeyInput.dispatch("input");
+    await pane.flushPendingEdits();
+    assert.equal(alerts.at(-1), "XPCOM login store temporarily unavailable");
+    assert.equal(
+      inlineErrors.at(-1),
+      "XPCOM login store temporarily unavailable",
+    );
+    assert.equal(
+      settingsMod.readActiveConfig().keys.api,
+      "sk-autofilled-reconciled",
+    );
+
+    // Next flush retries cleanly once login store succeeds
+    blockWrites = false;
+    await pane.flushPendingEdits();
+    assert.equal(
+      settingsMod.readActiveConfig().keys.api,
+      "sk-retry-after-error",
+    );
+    assert.equal(findLoginsCalled, 0);
+  };
+
+  await runHybridCase("throw");
+  await runHybridCase("empty");
+}
+
 console.log(
-  "Zotero 11 checks passed (manifest, bootstrap, CSP prefs, multi-tab toolbar, multi-window dock, extended dates)",
+  "Zotero 11 checks passed (manifest, bootstrap, CSP prefs, multi-tab toolbar, multi-window dock, extended dates, async & hybrid logins)",
 );

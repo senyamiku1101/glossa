@@ -4,6 +4,36 @@ All notable changes to Glossa are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.4] - 2026-12-29
+
+> [!IMPORTANT]
+> **重要升级提示 / Important Upgrade Notice**
+>
+> 上一版本 **`v0.4.3`** 在 **Zotero 11** 上存在严重的凭证读写问题，会导致无法正常保存、读取或切换 API Key 与模型配置。请所有使用 `v0.4.3` 或 Zotero 11 的用户**尽快更新至 `v0.4.4`**，并在更新后重启一次 Zotero 以刷新脚本缓存。
+>
+> Release **`v0.4.3`** had a credential-storage bug on **Zotero 11** that prevented API keys and model profiles from being saved, read back, or switched reliably. All `v0.4.3` and Zotero 11 users should **upgrade to `v0.4.4` promptly** and restart Zotero once after updating.
+
+### Fixed
+
+- **Zotero 11 / Firefox 153 API key & profile saving**: migrated
+  `src/utils/secrets.ts` and `src/modules/settings.ts` from deprecated
+  synchronous `nsILoginManager` methods (`findLogins`, `modifyLogin`,
+  `removeLogin`, `addLogin`) to async reads via `getAllLogins()` (with
+  `searchLoginsAsync` and legacy sync fallbacks) and async writes
+  (`addLoginAsync`, `modifyLoginAsync`, `removeLoginAsync`). Keeps the hydrated
+  in-memory cache authoritative so hybrid `Services.logins` implementations
+  where `findLogins` still exists cannot wipe or bypass saved keys, and stores
+  new/updated credentials under a standard `https://glossa.openzotero.org`
+  origin while seamlessly reading and upgrading legacy `chrome://glossa`
+  entries.
+- **Settings pane input reconciliation, error surfacing & hot-upgrade cache**:
+  reconciles non-empty DOM API key fields before connection tests, profile
+  save/overwrite/switch, model fetches, and Settings close; preserves dirty
+  state for retry and reports credential errors both inline in the test output
+  panel and via alert dialogs; uses XUL-safe attributes for `<vbox>` mount
+  idempotency; and invalidates Gecko's `startupcache` on plugin startup and
+  shutdown so hot XPI upgrades immediately load new scripts.
+
 ## [0.4.3] - 2026-12-28
 
 ### Added

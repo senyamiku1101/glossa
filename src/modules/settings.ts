@@ -1,5 +1,10 @@
 import { getPref, setPref } from "../utils/prefs";
-import { getSecret, getSecretStrict, setSecretPair } from "../utils/secrets";
+import {
+  ensureSecretsLoaded,
+  getSecret,
+  getSecretStrictAsync,
+  setSecretPair,
+} from "../utils/secrets";
 import type { AgentWritePolicy } from "../utils/agentApproval";
 import {
   configEquals,
@@ -50,10 +55,10 @@ export function readKeys(): Keys {
   return { api: getSecret("api.key"), embed: getSecret("embed.key") };
 }
 
-function readKeysStrict(): Keys {
+async function readKeysStrictAsync(): Promise<Keys> {
   return {
-    api: getSecretStrict("api.key"),
-    embed: getSecretStrict("embed.key"),
+    api: await getSecretStrictAsync("api.key"),
+    embed: await getSecretStrictAsync("embed.key"),
   };
 }
 
@@ -68,9 +73,10 @@ function runConfigTransition<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-/** Await any in-flight profile/config switch before snapshotting credentials. */
-export function waitForConfigIdle(): Promise<void> {
-  return configTransition;
+/** Await any in-flight profile/config switch and ensure secrets are hydrated. */
+export async function waitForConfigIdle(): Promise<void> {
+  await configTransition;
+  await ensureSecretsLoaded();
 }
 
 /**
@@ -166,10 +172,10 @@ export function profileKeys(id: string): Keys {
   };
 }
 
-function profileKeysStrict(id: string): Keys {
+async function profileKeysStrictAsync(id: string): Promise<Keys> {
   return {
-    api: getSecretStrict(`profile:${id}:api`),
-    embed: getSecretStrict(`profile:${id}:embed`),
+    api: await getSecretStrictAsync(`profile:${id}:api`),
+    embed: await getSecretStrictAsync(`profile:${id}:embed`),
   };
 }
 
@@ -187,7 +193,7 @@ async function storeProfileKeys(id: string, keys: Keys) {
 /** Snapshot the current settings under `name`, replacing a same-named one. */
 export async function saveCurrentAs(name: string) {
   return runConfigTransition(async () => {
-    const keys = readKeysStrict();
+    const keys = await readKeysStrictAsync();
     const profiles = getProfiles();
     const existing = profiles.find((p) => p.name === name);
     const profile: Profile = {
@@ -210,7 +216,7 @@ export async function overwriteProfile(id: string) {
     const profiles = getProfiles();
     const target = profiles.find((p) => p.id === id);
     if (!target) return;
-    const keys = readKeysStrict();
+    const keys = await readKeysStrictAsync();
     const nextConfig = readConfig();
     await storeProfileKeys(id, keys);
     target.config = nextConfig;
@@ -241,7 +247,7 @@ export async function applyProfile(id: string) {
     if (!profile) return;
     // Read target credentials strictly first so a locked login store aborts
     // cleanly before touching active secrets or URL/model prefs.
-    const keys = profileKeysStrict(id);
+    const keys = await profileKeysStrictAsync(id);
     await setSecretPair(["api.key", keys.api], ["embed.key", keys.embed]);
     writeConfigPrefs(profile.config);
     setPref("profiles.active", id);

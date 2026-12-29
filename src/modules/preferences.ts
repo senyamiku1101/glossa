@@ -2,7 +2,12 @@ import { config } from "../../package.json";
 import { getString } from "../utils/locale";
 import { getPref, setPref } from "../utils/prefs";
 import { conversationsDir, io } from "../utils/paths";
-import { getSecret, setSecret, type SecretName } from "../utils/secrets";
+import {
+  ensureSecretsLoaded,
+  getSecret,
+  setSecret,
+  type SecretName,
+} from "../utils/secrets";
 import {
   CHAT_PRESETS,
   DEFAULT_SYSTEM_PROMPT,
@@ -62,6 +67,7 @@ import {
   resolveAgentConfig,
   resolveProfile,
   saveCurrentAs,
+  waitForConfigIdle,
 } from "./settings";
 import { initTagEditor } from "./tagEditor";
 
@@ -78,7 +84,15 @@ export function initPreferencesPane(win: Window) {
     `${ref}-preferences`,
   ) as HTMLElement | null;
   if (!root) return;
-  if (root.dataset?.glossaPrefsMounted === "1") return;
+  if (
+    root.getAttribute?.("data-glossa-prefs-mounted") === "1" ||
+    root.dataset?.glossaPrefsMounted === "1"
+  ) {
+    return;
+  }
+  if (typeof root.setAttribute === "function") {
+    root.setAttribute("data-glossa-prefs-mounted", "1");
+  }
   if (root.dataset) root.dataset.glossaPrefsMounted = "1";
   new PreferencesPane(win).init();
 }
@@ -93,6 +107,11 @@ class PreferencesPane {
   private profilesTimer?: number;
   private markdownTestRunning = false;
   private mcpTestRunning = false;
+  private dirtyControls = new Set<Control>();
+  private dirtySecrets = new Map<SecretName, HTMLInputElement>();
+  private secretInputs: Array<{ id: string; name: SecretName }> = [];
+  private secretWrites = new Set<Promise<void>>();
+  private disposed = false;
 
   constructor(private readonly win: Window) {
     this.doc = win.document;
@@ -119,7 +138,10 @@ class PreferencesPane {
     this.initMcp();
     initTagEditor(this.doc);
     this.refreshDerived();
-    this.win.addEventListener("unload", () => this.dispose(), { once: true });
+    void this.hydrateSecrets();
+    const onTeardown = () => this.dispose();
+    this.win.addEventListener("pagehide", onTeardown, { once: true });
+    this.win.addEventListener("unload", onTeardown, { once: true });
   }
 
   /** Primary functional tabs + inner Chat/Embeddings sub-tabs inside Models. */
@@ -193,6 +215,12 @@ class PreferencesPane {
   }
 
   private dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.flushControlsSync();
+    for (const [name, input] of [...this.dirtySecrets]) {
+      void this.commitSecretInput(input, name);
+    }
     if (this.profilesTimer !== undefined) {
       this.win.clearTimeout(this.profilesTimer);
       this.profilesTimer = undefined;
@@ -226,6 +254,11 @@ class PreferencesPane {
       control.addEventListener(live ? "input" : "change", () =>
         this.write(control),
       );
+      if (!live && !isCheckbox(control) && control.localName !== "select") {
+        control.addEventListener("input", () => {
+          this.dirtyControls.add(control);
+        });
+      }
     }
     for (const key of keys) {
       const symbol = Zotero.Prefs.registerObserver(
@@ -238,7 +271,56 @@ class PreferencesPane {
     }
   }
 
+  private flushControlsSync() {
+    for (const control of [...this.dirtyControls]) {
+      this.write(control);
+    }
+  }
+
+  private async flushPendingEdits() {
+    this.flushControlsSync();
+    const toCommit = new Map<SecretName, HTMLInputElement>(this.dirtySecrets);
+    for (const { id, name } of this.secretInputs) {
+      if (toCommit.has(name)) continue;
+      const input = this.el<HTMLInputElement>(id);
+      if (!input) continue;
+      const domVal = input.value.trim();
+      if (domVal && domVal !== getSecret(name)) {
+        toCommit.set(name, input);
+      }
+    }
+    const pending: Promise<void>[] = [];
+    for (const [name, input] of toCommit) {
+      pending.push(this.commitSecretInput(input, name));
+    }
+    if (pending.length) await Promise.allSettled(pending);
+    if (this.secretWrites.size) {
+      await Promise.allSettled([...this.secretWrites]);
+    }
+    if (typeof waitForConfigIdle === "function") {
+      await waitForConfigIdle();
+    }
+  }
+
+  private async hydrateSecrets() {
+    if (typeof ensureSecretsLoaded !== "function") return;
+    const ok = await ensureSecretsLoaded(true);
+    if (!ok || this.disposed) return;
+    for (const { id, name } of this.secretInputs) {
+      if (this.dirtySecrets.has(name)) continue;
+      const input = this.el<HTMLInputElement>(id);
+      if (!input || this.doc.activeElement === input) continue;
+      const stored = getSecret(name);
+      if (!stored && input.value.trim()) continue;
+      input.value = stored;
+    }
+    this.renderProfiles();
+    this.renderAgentProfile();
+    this.renderTranslationProfiles();
+  }
+
   private write(control: Control) {
+    this.dirtyControls.delete(control);
     const key = control.dataset.pref!;
     let value: string | number | boolean = control.value;
     if (isCheckbox(control)) {
@@ -381,6 +463,7 @@ class PreferencesPane {
     button.disabled = true;
     result.textContent = getString("markdown-test-running");
     try {
+      await this.flushPendingEdits();
       const mineru = readSettings().provider === "mineru-cloud";
       await setSecret(
         mineru ? "markdown.mineru.token" : "markdown.cloud.token",
@@ -605,18 +688,45 @@ class PreferencesPane {
   /** Key fields are not bound to prefs; they read and write the login store. */
   private bindSecret(id: string, name: SecretName) {
     const input = this.el<HTMLInputElement>(id);
+    this.secretInputs.push({ id, name });
     input.value = getSecret(name);
+    input.addEventListener("input", () => {
+      this.dirtySecrets.set(name, input);
+    });
     input.addEventListener("change", () => {
-      setSecret(name, input.value.trim())
-        .then(() => {
-          this.scheduleProfiles();
-          if (name.startsWith("markdown.")) resumeQueue();
-        })
-        .catch((error) => ztoolkit.log(`[Glossa] cannot save ${name}`, error));
+      void this.commitSecretInput(input, name);
     });
   }
 
+  private commitSecretInput(
+    input: HTMLInputElement,
+    name: SecretName,
+  ): Promise<void> {
+    this.dirtySecrets.delete(name);
+    const task = setSecret(name, input.value.trim())
+      .then(() => {
+        if (!this.disposed) {
+          this.scheduleProfiles();
+          if (name.startsWith("markdown.")) resumeQueue();
+        }
+      })
+      .catch((error) => {
+        ztoolkit.log(`[Glossa] cannot save ${name}`, error);
+        if (!this.disposed) {
+          this.dirtySecrets.set(name, input);
+          this.reportError(formatError(error));
+        }
+      });
+    this.secretWrites.add(task);
+    void task.finally(() => {
+      this.secretWrites.delete(task);
+    });
+    return task;
+  }
+
   private refreshSecrets() {
+    this.dirtySecrets.delete("api.key");
+    this.dirtySecrets.delete("embed.key");
     this.el<HTMLInputElement>("api-key").value = getSecret("api.key");
     this.el<HTMLInputElement>("embed-key").value = getSecret("embed.key");
   }
@@ -717,6 +827,7 @@ class PreferencesPane {
   }
 
   private async openModelMenu(anchor: HTMLButtonElement, forceRefresh = false) {
+    await this.flushPendingEdits();
     const cfg = readActiveConfig();
     const cacheKey = `chat|${modelsUrl(cfg)}|${cfg.keys.api}`;
     await this.openFetchedModelMenu(
@@ -732,6 +843,7 @@ class PreferencesPane {
     anchor: HTMLButtonElement,
     forceRefresh = false,
   ) {
+    await this.flushPendingEdits();
     const cfg = readActiveConfig();
     const url = embedModelsUrl(cfg);
     if (!url) {
@@ -926,7 +1038,7 @@ class PreferencesPane {
       },
       {
         label: getString("profile-save-here"),
-        onCommand: () => void overwriteProfile(profile.id),
+        onCommand: () => void this.overwriteSavedProfile(profile.id),
       },
       {
         label: getString("profile-delete"),
@@ -934,45 +1046,81 @@ class PreferencesPane {
           const text = getString("profile-delete-confirm", {
             args: { name: profile.name },
           });
-          if (this.confirm(text)) void deleteProfile(profile.id);
+          if (this.confirm(text)) void this.deleteSavedProfile(profile.id);
         },
       },
     ]);
   }
 
-  private async saveProfile() {
-    const profiles = getProfiles();
-    const activeId = matchingProfileId() || String(getPref("profiles.active"));
-    const current = profiles.find((p) => p.id === activeId);
-    const name = this.prompt(
-      getString("profile-name-prompt"),
-      current?.name ||
-        getString("profile-default-name", {
-          args: { n: profiles.length + 1 },
-        }),
-    );
-    if (!name) return;
-    const exists = profiles.some((p) => p.name === name);
-    if (
-      exists &&
-      !this.confirm(getString("profile-overwrite-confirm", { args: { name } }))
-    ) {
-      return;
+  private async overwriteSavedProfile(id: string) {
+    try {
+      await this.flushPendingEdits();
+      await overwriteProfile(id);
+      this.renderProfiles();
+    } catch (error) {
+      ztoolkit.log("[Glossa] cannot overwrite profile", error);
+      this.reportError(formatError(error));
     }
-    await saveCurrentAs(name);
-    this.renderProfiles();
+  }
+
+  private async deleteSavedProfile(id: string) {
+    try {
+      await deleteProfile(id);
+      this.renderProfiles();
+    } catch (error) {
+      ztoolkit.log("[Glossa] cannot delete profile", error);
+      this.reportError(formatError(error));
+    }
+  }
+
+  private async saveProfile() {
+    try {
+      await this.flushPendingEdits();
+      const profiles = getProfiles();
+      const activeId =
+        matchingProfileId() || String(getPref("profiles.active"));
+      const current = profiles.find((p) => p.id === activeId);
+      const name = this.prompt(
+        getString("profile-name-prompt"),
+        current?.name ||
+          getString("profile-default-name", {
+            args: { n: profiles.length + 1 },
+          }),
+      );
+      if (!name) return;
+      const exists = profiles.some((p) => p.name === name);
+      if (
+        exists &&
+        !this.confirm(
+          getString("profile-overwrite-confirm", { args: { name } }),
+        )
+      ) {
+        return;
+      }
+      await saveCurrentAs(name);
+      this.renderProfiles();
+    } catch (error) {
+      ztoolkit.log("[Glossa] cannot save profile", error);
+      this.reportError(formatError(error));
+    }
   }
 
   private async switchProfile(profile: Profile) {
-    const matching = matchingProfileId();
-    if (matching === profile.id) return;
-    if (!matching && !this.confirm(getString("profile-switch-unsaved"))) {
-      return;
+    try {
+      await this.flushPendingEdits();
+      const matching = matchingProfileId();
+      if (matching === profile.id) return;
+      if (!matching && !this.confirm(getString("profile-switch-unsaved"))) {
+        return;
+      }
+      await applyProfile(profile.id);
+      // Prefs update through their observers; keys have none.
+      this.refreshSecrets();
+      this.renderProfiles();
+    } catch (error) {
+      ztoolkit.log("[Glossa] cannot switch profile", error);
+      this.reportError(formatError(error));
     }
-    await applyProfile(profile.id);
-    // Prefs update through their observers; keys have none.
-    this.refreshSecrets();
-    this.renderProfiles();
   }
 
   private prompt(text: string, value = "") {
@@ -993,7 +1141,21 @@ class PreferencesPane {
   }
 
   private alert(text: string) {
-    Services.prompt.alert(this.win as any, "Glossa", text);
+    try {
+      const targetWin =
+        this.win ||
+        (typeof Zotero !== "undefined" ? Zotero.getMainWindow?.() : null);
+      Services.prompt.alert(targetWin as any, "Glossa", text);
+    } catch (error) {
+      ztoolkit.log("[Glossa] alert dialog failed", error);
+    }
+  }
+
+  private reportError(text: string) {
+    if (this.output()) {
+      this.line("error", text);
+    }
+    this.alert(text);
   }
 
   // ---- Research Agent dedicated profile
@@ -1204,6 +1366,7 @@ class PreferencesPane {
   }
 
   private async runTest() {
+    await this.flushPendingEdits();
     let cfg = readActiveConfig();
     if (cfg.urlMode === "full" && !looksLikeFullUrl(cfg.url)) {
       if (this.confirm(getString("test-url-mismatch"))) {
@@ -1236,6 +1399,7 @@ class PreferencesPane {
 
   /** Test every saved profile, three at a time, without switching to it. */
   private async testAll() {
+    await this.flushPendingEdits();
     const profiles = getProfiles();
     if (!profiles.length) return;
     const out = this.output();
@@ -1468,6 +1632,13 @@ function mark(cell: HTMLElement, kind: TestKind, detail: string) {
   ];
   cell.title = detail;
   cell.className = `glossa-line-${kind}`;
+}
+
+function formatError(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  const msg = (error as any)?.message;
+  if (typeof msg === "string" && msg) return msg;
+  return String(error);
 }
 
 function isInput(control: Control): control is HTMLInputElement {
